@@ -222,5 +222,35 @@ TEST(PadSupportTest, MalformedQuantizedConstInput) {
   EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
 }
 
+// A tensor of batch 1 has no batch axis on the GPU, so its batch (dimension 0)
+// cannot be padded; its other dimensions can.
+TEST(PadSupportTest, BatchOfBatchOne) {
+  StubContextBuilder context_builder;
+  const int input = context_builder.AddTensor(kTfLiteFloat32, {1, 32, 4});
+  const int paddings = context_builder.AddConstTensor(kTfLiteInt32, {3, 2});
+  const int output = context_builder.AddTensor(kTfLiteFloat32, {3, 32, 4});
+  context_builder.SetOp(kTfLiteBuiltinPad, /*version=*/1,
+                        /*params=*/nullptr,
+                        /*inputs=*/{input, paddings},
+                        /*outputs=*/{output});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_NE(context, nullptr);
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+}
+
+TEST(PadSupportTest, OtherDimensionOfBatchOne) {
+  StubContextBuilder context_builder;
+  const int input = context_builder.AddTensor(kTfLiteFloat32, {1, 32, 4});
+  const int paddings = context_builder.AddConstTensor(kTfLiteInt32, {3, 2});
+  const int output = context_builder.AddTensor(kTfLiteFloat32, {1, 33, 4});
+  context_builder.SetOp(kTfLiteBuiltinPad, /*version=*/1,
+                        /*params=*/nullptr,
+                        /*inputs=*/{input, paddings},
+                        /*outputs=*/{output});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_NE(context, nullptr);
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), ElementsAre(0));
+}
+
 }  // namespace
 }  // namespace litert::ml_drift::ir

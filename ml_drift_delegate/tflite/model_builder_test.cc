@@ -4367,6 +4367,85 @@ TEST(MirrorPadOperationParserTest, TestIsSupported) {
           .ok());
 }
 
+// A PAD of a runtime input (tensor 1) with constant paddings (tensor 2) and an
+// output (tensor 3). The delegate places a rank-2 tensor at BHWC(d0, 1, 1, d1)
+// and a rank-3 tensor at BHWC(d0, 1, d1, d2), and the paddings must follow.
+class PadAxesTest : public testing::Test {
+ protected:
+  absl::Status IsSupported(const std::vector<int>& input,
+                           const std::vector<int32_t>& paddings,
+                           const std::vector<int>& output) {
+    context_ = std::make_unique<StubTfLiteContext>(
+        kTfLiteBuiltinPad, /*op_version=*/2, /*num_inputs=*/2, input);
+    context_->ChangeTensorShape(2, {static_cast<int>(paddings.size()) / 2, 2});
+    context_->SetTensorType(2, kTfLiteInt32, kTfLiteMmapRo);
+    std::memcpy(context_->tensor(2)->data.i32, paddings.data(),
+                paddings.size() * sizeof(int32_t));
+    context_->ChangeTensorShape(3, output);
+    parser_ = NewOperationParser(context_->node(), context_->registration());
+    return parser_->IsSupported(context_.get(), context_->node(),
+                                context_->registration());
+  }
+
+  ::ml_drift::PadAttributes Parse(const std::vector<int>& input,
+                                  const std::vector<int32_t>& paddings,
+                                  const std::vector<int>& output) {
+    EXPECT_OK(IsSupported(input, paddings, output));
+    ::ml_drift::GraphFloat32 graph;
+    absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+    ObjectReader reader(&graph, context_.get(), context_->node(),
+                        &tensor_to_value, /*quant_conversion_map=*/nullptr,
+                        /*tensor_to_buffer_id_map=*/nullptr,
+                        /*shared_tensor_map=*/nullptr);
+    parser_->Parse(context_->node(), context_->registration(), &graph, &reader);
+    return std::any_cast<::ml_drift::PadAttributes>(
+        graph.nodes().back()->operation.attributes);
+  }
+
+  std::unique_ptr<StubTfLiteContext> context_;
+  std::unique_ptr<TFLiteOperationParser> parser_;
+};
+
+// LiteRT#9272: [16, 32, 1] -> [16, 64, 1] pads the W of BHWC(16, 1, 32, 1). A
+// batch padding of 1 made every output row read the input row before it.
+TEST_F(PadAxesTest, Rank3MiddleAxis) {
+  const auto attr = Parse({16, 32, 1}, {0, 0, 0, 32, 0, 0}, {16, 64, 1});
+  EXPECT_EQ(attr.prepended, ::ml_drift::BHWC(0, 0, 0, 0));
+  EXPECT_EQ(attr.appended, ::ml_drift::BHWC(0, 0, 32, 0));
+}
+
+// Dimension 0 of a rank-3 tensor is its batch, not H.
+TEST_F(PadAxesTest, Rank3OuterAxis) {
+  const auto attr = Parse({4, 8, 2}, {1, 2, 0, 0, 0, 0}, {7, 8, 2});
+  EXPECT_EQ(attr.prepended, ::ml_drift::BHWC(1, 0, 0, 0));
+  EXPECT_EQ(attr.appended, ::ml_drift::BHWC(2, 0, 0, 0));
+}
+
+TEST_F(PadAxesTest, Rank3InnermostAxis) {
+  const auto attr = Parse({1, 8, 32}, {0, 0, 0, 0, 0, 4}, {1, 8, 36});
+  EXPECT_EQ(attr.prepended, ::ml_drift::BHWC(0, 0, 0, 0));
+  EXPECT_EQ(attr.appended, ::ml_drift::BHWC(0, 0, 0, 4));
+}
+
+// F.pad(x, (1, 0)) on [4, 32], placed at BHWC(4, 1, 1, 32).
+TEST_F(PadAxesTest, Rank2) {
+  const auto attr = Parse({4, 32}, {0, 0, 1, 0}, {4, 33});
+  EXPECT_EQ(attr.prepended, ::ml_drift::BHWC(0, 0, 0, 1));
+  EXPECT_EQ(attr.appended, ::ml_drift::BHWC(0, 0, 0, 0));
+}
+
+TEST_F(PadAxesTest, Rank4) {
+  const auto attr =
+      Parse({1, 16, 32, 1}, {0, 0, 0, 0, 0, 32, 0, 0}, {1, 16, 64, 1});
+  EXPECT_EQ(attr.prepended, ::ml_drift::BHWC(0, 0, 0, 0));
+  EXPECT_EQ(attr.appended, ::ml_drift::BHWC(0, 0, 32, 0));
+}
+
+// A tensor of batch 1 has no batch axis on the GPU.
+TEST_F(PadAxesTest, BatchOfBatchOneIsNotSupported) {
+  EXPECT_FALSE(IsSupported({1, 32, 4}, {1, 1, 0, 0, 0, 0}, {3, 32, 4}).ok());
+}
+
 TEST(AveragePooling2DOperationParserTest, TestIsSupported) {
   // Invalid op_version
   auto context = std::make_unique<StubTfLiteContext>(

@@ -94,18 +94,13 @@ void ConvertPad(
     }
   }
 
-  if (paddings.shape.h == 4 && paddings.shape.w == 2) {
-    // 4x2 tensor with paddings.
-    attr.prepended = ::ml_drift::BHWC(paddings.data[0], paddings.data[2],
-                                      paddings.data[4], paddings.data[6]);
-    attr.appended = ::ml_drift::BHWC(paddings.data[1], paddings.data[3],
-                                     paddings.data[5], paddings.data[7]);
-  } else if (paddings.shape.h == 3 && paddings.shape.w == 2) {
-    // 3x2 tensor with paddings.
-    attr.prepended = ::ml_drift::BHWC(1, paddings.data[0], paddings.data[2],
-                                      paddings.data[4]);
-    attr.appended = ::ml_drift::BHWC(1, paddings.data[1], paddings.data[3],
-                                     paddings.data[5]);
+  // Row i of the paddings pads dimension i of the input, which
+  // ExtractTensorShape places on the axis ExtractAxisFromIndex returns
+  // ([N, C] -> BHWDC(N, 1, 1, 1, C), [N, W, C] -> BHWDC(N, 1, W, 1, C)).
+  for (int i = 0; i < paddings.shape.h; ++i) {
+    const ::ml_drift::Axis axis = ExtractAxisFromIndex(*input_tensor, i);
+    attr.prepended.set(axis, paddings.data[2 * i]);
+    attr.appended.set(axis, paddings.data[2 * i + 1]);
   }
   pad_op->attr = std::move(attr);
 }

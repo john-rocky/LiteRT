@@ -47,6 +47,31 @@ class ConvertPadTest : public ::testing::TestWithParam<TfLiteType> {
 
   void TearDown() override { DeleteStubDelegate(delegate_); }
 
+  // Delegates a PAD of a runtime input and returns its attributes.
+  ::ml_drift::PadAttributes ConvertRuntimePad(
+      const std::vector<int>& input, const std::vector<int32_t>& paddings,
+      const std::vector<int>& output) {
+    SingleOpInterpreterBuilder model(kTfLiteBuiltinPad, /*version=*/1);
+    model.AddInput(GetParam(), input);
+    std::vector<uint8_t> paddings_bytes(paddings.size() * sizeof(int32_t));
+    std::memcpy(paddings_bytes.data(), paddings.data(), paddings_bytes.size());
+    model.AddConstInput(kTfLiteInt32,
+                        {static_cast<int>(paddings.size()) / 2, 2},
+                        paddings_bytes);
+    model.AddOutput(GetParam(), output);
+    model.SetParameters(calloc(1, sizeof(TfLitePadParams)));
+    std::unique_ptr<::tflite::Interpreter> interpreter = model.Build();
+    if (!interpreter ||
+        interpreter->ModifyGraphWithDelegate(delegate_) != kTfLiteOk ||
+        GetIrModel(delegate_) == nullptr ||
+        GetIrModel(delegate_)->ops().size() != 1) {
+      ADD_FAILURE() << "The PAD was not delegated.";
+      return {};
+    }
+    return std::any_cast<::ml_drift::PadAttributes>(
+        GetIrModel(delegate_)->op(0)->attr);
+  }
+
   TfLiteDelegate* delegate_;
 };
 
@@ -102,9 +127,9 @@ TEST_P(ConvertPadTest, BasicPad3x2) {
   SingleOpInterpreterBuilder model(kTfLiteBuiltinPad, /*version=*/1);
   model.AddInput(GetParam(), {2, 3, 4});  // 3D input data
   std::vector<int32_t> paddings = {
-      1, 2,  // height
-      3, 1,  // width
-      0, 0   // channels
+      1, 2,  // dimension 0 (batch)
+      3, 1,  // dimension 1 (width)
+      0, 0   // dimension 2 (channels)
   };
   std::vector<uint8_t> paddings_bytes(paddings.size() * sizeof(int32_t));
   std::memcpy(paddings_bytes.data(), paddings.data(), paddings_bytes.size());
@@ -133,20 +158,50 @@ TEST_P(ConvertPadTest, BasicPad3x2) {
   ASSERT_TRUE(attr);
   EXPECT_EQ(attr->type, ::ml_drift::PaddingContentType::kZeros);
 
-  // For 3x2, prepended/appended b is implicitly 1 based on mapping.
+  // A 3D tensor is placed at BHWDC(d0, 1, d1, 1, d2): dimension 0 is the batch.
   EXPECT_EQ(attr->prepended.b, 1);
-  EXPECT_EQ(attr->prepended.h, 1);
+  EXPECT_EQ(attr->prepended.h, 0);
   EXPECT_EQ(attr->prepended.w, 3);
   EXPECT_EQ(attr->prepended.c, 0);
 
-  EXPECT_EQ(attr->appended.b, 1);
-  EXPECT_EQ(attr->appended.h, 2);
+  EXPECT_EQ(attr->appended.b, 2);
+  EXPECT_EQ(attr->appended.h, 0);
   EXPECT_EQ(attr->appended.w, 1);
   EXPECT_EQ(attr->appended.c, 0);
 
   // Sanity check inference.
   ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
   ASSERT_EQ(interpreter->Invoke(), kTfLiteOk);
+}
+
+// LiteRT#9272: [16, 32, 1] -> [16, 64, 1] pads the W of BHWDC(16, 1, 32, 1, 1).
+// A batch padding of 1 made every output row read the input row before it.
+TEST_P(ConvertPadTest, Rank3MiddleAxis) {
+  const auto attr =
+      ConvertRuntimePad({16, 32, 1}, {0, 0, 0, 32, 0, 0}, {16, 64, 1});
+  EXPECT_EQ(attr.prepended, ::ml_drift::BHWC(0, 0, 0, 0));
+  EXPECT_EQ(attr.appended, ::ml_drift::BHWC(0, 0, 32, 0));
+}
+
+TEST_P(ConvertPadTest, Rank3InnermostAxis) {
+  const auto attr =
+      ConvertRuntimePad({1, 8, 32}, {0, 0, 0, 0, 0, 4}, {1, 8, 36});
+  EXPECT_EQ(attr.prepended, ::ml_drift::BHWC(0, 0, 0, 0));
+  EXPECT_EQ(attr.appended, ::ml_drift::BHWC(0, 0, 0, 4));
+}
+
+// F.pad(x, (1, 0)) on [4, 32], placed at BHWDC(4, 1, 1, 1, 32).
+TEST_P(ConvertPadTest, Rank2) {
+  const auto attr = ConvertRuntimePad({4, 32}, {0, 0, 1, 0}, {4, 33});
+  EXPECT_EQ(attr.prepended, ::ml_drift::BHWC(0, 0, 0, 1));
+  EXPECT_EQ(attr.appended, ::ml_drift::BHWC(0, 0, 0, 0));
+}
+
+TEST_P(ConvertPadTest, Rank4) {
+  const auto attr = ConvertRuntimePad({1, 16, 32, 1}, {0, 0, 0, 0, 0, 32, 0, 0},
+                                      {1, 16, 64, 1});
+  EXPECT_EQ(attr.prepended, ::ml_drift::BHWC(0, 0, 0, 0));
+  EXPECT_EQ(attr.appended, ::ml_drift::BHWC(0, 0, 32, 0));
 }
 
 TEST_P(ConvertPadTest, PadV2) {

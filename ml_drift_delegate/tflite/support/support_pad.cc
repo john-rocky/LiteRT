@@ -200,6 +200,13 @@ bool IsPadSupported(const TfLiteContext* absl_nonnull context,
                        "inputs[0]", *error)) {
     return false;
   }
+  // Dimension 0 is the batch, and a tensor of batch 1 has no batch axis on the
+  // GPU, so the kernel cannot pad it.
+  if (input_tensor.dims->data[0] == 1 && output_tensor.dims->size > 0 &&
+      output_tensor.dims->data[0] != 1) {
+    *error = "Padding the batch of a tensor with batch 1 is not supported.";
+    return false;
+  }
 
   return true;
 }
