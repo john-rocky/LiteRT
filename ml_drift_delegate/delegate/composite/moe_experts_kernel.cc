@@ -378,7 +378,7 @@ std::unique_ptr<::ml_drift::GPUOperation> CreateScaleWithBatchIds(
     const ::ml_drift::TensorDescriptor& active_ids,
     const ::ml_drift::TensorDescriptor& active_scales,
     const ::ml_drift::TensorDescriptor& scales,
-    const ::ml_drift::TensorDescriptor& dst) {
+    const ::ml_drift::TensorDescriptor& dst, bool flat_input) {
   ScaleWithBatchIdsOp op;
   op.AddSrcTensor("input", input);
   op.AddSrcTensor("active_ids", active_ids);
@@ -386,6 +386,10 @@ std::unique_ptr<::ml_drift::GPUOperation> CreateScaleWithBatchIds(
   op.AddSrcTensor("scales", scales);
   op.AddDstTensor("dst", dst);
   op.tensor_to_grid_ = ::ml_drift::TensorToGrid::kWBToX_HDToY_SToZ;
+  // Input [B, S, AE, D] is read at (ae_id, x). Input [B, S * AE, 1, D] is read
+  // at row x * AE + ae_id, the dispatch order of CreateDispatchTokenIndices.
+  const std::string input_coords =
+      flat_input ? "0, x * num_active + ae_id" : "ae_id, x";
   op.code_ = R"(
 MAIN_FUNCTION($0) {
   int linear_id = ucl::GetGlobalId<0>();
@@ -397,13 +401,16 @@ MAIN_FUNCTION($0) {
       s >= args.dst.Slices()) {
     return;
   }
+  int num_active = args.active_ids.Channels();
   float4 sum = ucl::Init<float4>(0.0f);
-  for (int ae_id = 0; ae_id < args.input.Width(); ++ae_id) {
+  for (int ae_id = 0; ae_id < num_active; ++ae_id) {
     int expert_id;
     args.active_ids.ReadPerChannel<int>(expert_id, x, 0, ae_id, b);
     float scale_value;
     args.scales.ReadPerChannel<float>(scale_value, 0, 0, expert_id, 0);
-    float4 in_value = ucl::Convert<float4>(args.input.Read(ae_id, x, s, b));
+    float4 in_value =
+        ucl::Convert<float4>(args.input.Read()" +
+              input_coords + R"(, s, b));
     float active_scale;
     args.active_scales.ReadPerChannel<float>(active_scale, x, 0, ae_id, b);
     sum += in_value * (scale_value * active_scale);
@@ -457,13 +464,17 @@ absl::StatusOr<::ml_drift::GpuModelBuilder::TensorHandle> ScaleWithBatchIds(
   const ::ml_drift::BHWC ids_shape = active_ids.tensor_desc.GetBHWCShape();
   const ::ml_drift::BHWC weights_shape =
       active_scales.tensor_desc.GetBHWCShape();
-  if (input_shape.h != ids_shape.w || input_shape.w != ids_shape.c ||
-      ids_shape != weights_shape) {
+  const bool flat_input = input_shape.w == 1 &&
+                          input_shape.h == ids_shape.w * ids_shape.c &&
+                          ids_shape == weights_shape;
+  if (!flat_input &&
+      (input_shape.h != ids_shape.w || input_shape.w != ids_shape.c ||
+       ids_shape != weights_shape)) {
     return absl::InvalidArgumentError(
-        "MoE ScaleWithBatchIds requires input [B, S, AE, D] and active_ids / "
-        "active_scales [B, 1, S, AE].");
+        "MoE ScaleWithBatchIds requires input [B, S, AE, D] or [B, S*AE, 1, D] "
+        "and active_ids / active_scales [B, 1, S, AE].");
   }
-  const ::ml_drift::BHWC dst_shape(input_shape.b, 1, input_shape.h,
+  const ::ml_drift::BHWC dst_shape(input_shape.b, 1, ids_shape.w,
                                    input_shape.c);
   ::ml_drift::GpuModelBuilder::TensorHandle dst =
       model_builder->AddTensor(dst_shape, input.tensor_desc.GetDataType());
@@ -471,7 +482,7 @@ absl::StatusOr<::ml_drift::GpuModelBuilder::TensorHandle> ScaleWithBatchIds(
       {input, active_ids, active_scales, scales}, {dst},
       CreateScaleWithBatchIds(input.tensor_desc, active_ids.tensor_desc,
                               active_scales.tensor_desc, scales.tensor_desc,
-                              dst.tensor_desc),
+                              dst.tensor_desc, flat_input),
       "moe_scale_with_batch_ids");
   return dst;
 }
@@ -736,9 +747,17 @@ absl::Status BuildMoeExpertsGpuGraph(
       expert_outputs =
           model_builder->Transpose(remapped_dst, ::ml_drift::BHWC(0, 2, 1, 3));
     } else {
-      expert_outputs = MaybeReshape(
-          model_builder, expert_outputs,
-          ::ml_drift::BHWC(1, sequence_size, num_active_experts, model_dim));
+      // Expert outputs of shape [1, S * AE, 1, D] (row token * AE + route, the
+      // order of CreateDispatchTokenIndices) go to ScaleWithBatchIds as they
+      // are: it reads that layout directly. MaybeReshape to [1, S, AE, D] adds
+      // a Reshape node when AE > 1; other shapes still go through it.
+      const ::ml_drift::BHWC flat_shape(1, sequence_size * num_active_experts,
+                                        1, model_dim);
+      if (expert_outputs.tensor_desc.GetBHWCShape() != flat_shape) {
+        expert_outputs = MaybeReshape(
+            model_builder, expert_outputs,
+            ::ml_drift::BHWC(1, sequence_size, num_active_experts, model_dim));
+      }
     }
 
     ABSL_ASSIGN_OR_RETURN(

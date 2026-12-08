@@ -191,6 +191,26 @@ bool HasNodeWithSubstring(const ::ml_drift::GpuModel& gpu_model,
   return false;
 }
 
+// Returns true if the first input of the non-packed "moe_scale_with_batch_ids"
+// node is written by a node whose name contains "reshape".
+bool ScaleReductionReadsReshapeOutput(const ::ml_drift::GpuModel& gpu_model) {
+  for (const auto& combine : gpu_model.nodes) {
+    if (!absl::StrContains(combine.name, "moe_scale_with_batch_ids") ||
+        absl::StrContains(combine.name, "from_packed") ||
+        combine.inputs.empty()) {
+      continue;
+    }
+    for (const auto& node : gpu_model.nodes) {
+      if (absl::StrContains(node.name, "reshape") &&
+          std::find(node.outputs.begin(), node.outputs.end(),
+                    combine.inputs[0]) != node.outputs.end()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 ::ml_drift::GpuInfo MakeTestGpuInfo() {
   ::ml_drift::GpuInfo gpu_info;
   gpu_info.gpu_api = ::ml_drift::GpuApi::kOpenCl;
@@ -219,6 +239,9 @@ TEST(MoeExpertsKernelTest, DecodeSingleTokenSkipsGatherAndFusesScaleReduction) {
       HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids_from_packed"));
   EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "init_inverse_experts_remap"));
   EXPECT_FALSE(HasNodeWithSubstring(gpu_model, "build_inverse_experts_remap"));
+  // The expert outputs [1, S * AE, 1, D] go to the scale reduction without a
+  // reshape to [1, S, AE, D].
+  EXPECT_FALSE(ScaleReductionReadsReshapeOutput(gpu_model));
 }
 
 TEST(MoeExpertsKernelTest,
@@ -238,6 +261,7 @@ TEST(MoeExpertsKernelTest,
   EXPECT_TRUE(HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids"));
   EXPECT_FALSE(
       HasNodeWithSubstring(gpu_model, "moe_scale_with_batch_ids_from_packed"));
+  EXPECT_FALSE(ScaleReductionReadsReshapeOutput(gpu_model));
 }
 
 TEST(MoeExpertsKernelTest,

@@ -397,6 +397,17 @@ TEST_P(MoeExpertsKernelGpuTest, SoftcappedSiluMatchesCpuReference) {
       /*gate_softcap=*/2.5f, /*up_softcap=*/1.5f, /*src_amplitude=*/3.0f));
 }
 
+TEST_P(MoeExpertsKernelGpuTest, MultiTokenNonPackedMatchesCpuReference) {
+  // 2 tokens * 2 active experts = 4 <= 4 experts -> non-packed path; token 1
+  // reads rows 2 and 3 of the expert outputs [1, S * AE, 1, D].
+  const std::vector<int> top_indices = {1, 3, 0, 2};
+  ASSERT_OK(RunMoeKernelGpuTest(*exec_env, precision(), storage(),
+                                /*sequence_size=*/2, /*num_experts=*/4,
+                                /*num_active_experts=*/2, /*model_dim=*/16,
+                                /*hidden_dim=*/32, top_indices,
+                                /*expect_packed_reduction=*/false));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     MoeExpertsKernelGpuTestSuite, MoeExpertsKernelGpuTest,
     Combine(ValuesIn({::ml_drift::CalculationsPrecision::kF32,
