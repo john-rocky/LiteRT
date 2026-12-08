@@ -888,12 +888,51 @@ cc_library(
         ":fuse_sdpa_transposed_reshape",
         ":fuse_short_conv_step",
         ":fuse_split_sdpa_cache_update",
+        ":rms_norm_flatten",
         "//ml_drift_delegate/delegate:delegate_options",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@ml_drift//ml_drift/common:gpu_info",
         "@ml_drift//ml_drift/common:ir_model",
         "@ml_drift//ml_drift/common:model",
+    ],
+)
+
+cc_library(
+    name = "rms_norm_flatten",
+    srcs = ["rms_norm_flatten.cc"],
+    hdrs = ["rms_norm_flatten.h"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/strings",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:kernel_info",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+        "@ml_drift//ml_drift/common:types",
+        "@ml_drift//ml_drift/common/kernels:mean_stddev_normalization",
+        "@ml_drift//ml_drift/common/task:gpu_operation",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/common/task:tuning_type",
+    ],
+)
+
+cc_test(
+    name = "rms_norm_flatten_test",
+    srcs = ["rms_norm_flatten_test.cc"],
+    deps = [
+        ":rms_norm_flatten",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
     ],
 )
 
@@ -1858,6 +1897,7 @@ cc_library(
         ":qkv_norm_rope_parser",
         ":qsa_indexer_update_kernel",
         ":qsa_indexer_update_parser",
+        ":rms_norm_flatten",
         ":runtime_batched_matmul_kernel",
         ":runtime_batched_matmul_parser",
         ":sdpa_kernel",
