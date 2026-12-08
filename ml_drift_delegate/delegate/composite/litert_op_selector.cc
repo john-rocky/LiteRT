@@ -37,6 +37,7 @@
 #include "ml_drift_delegate/delegate/composite/add_values_to_cache_parser.h"
 #include "ml_drift_delegate/delegate/composite/block_ffw_kernel.h"
 #include "ml_drift_delegate/delegate/composite/block_ffw_parser.h"
+#include "ml_drift_delegate/delegate/composite/channel_group_mean.h"
 #include "ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_kernel.h"
 #include "ml_drift_delegate/delegate/composite/fused_sdpa_cache_update_parser.h"
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_kernel.h"
@@ -268,6 +269,9 @@ absl::Status LiteRtOpSelector::GPUOperationFromNode(
   }
   if (node.operation.type == kShortConvStepType) {
     return CreateShortConvStepFromNode(inputs, outputs, node, model_builder);
+  }
+  if (node.operation.type == kChannelGroupMeanType) {
+    return CreateChannelGroupMeanFromNode(inputs, outputs, node, model_builder);
   }
   if (node.operation.type == kQsaIndexerUpdateType) {
     int param_index = inputs.size() > kQsaIndexerStartPosGpuInput

@@ -1,0 +1,293 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "ml_drift_delegate/delegate/composite/channel_group_mean.h"
+
+#include <any>
+#include <cstddef>
+#include <set>
+
+#include "testing/base/public/gunit.h"
+#include "ml_drift/common/data_type.h"  // from @ml_drift
+#include "ml_drift/common/model.h"  // from @ml_drift
+#include "ml_drift/common/operations.h"  // from @ml_drift
+#include "ml_drift/common/shape.h"  // from @ml_drift
+
+namespace litert::ml_drift {
+namespace {
+
+using ::ml_drift::Axis;
+using ::ml_drift::BHWC;
+using ::ml_drift::DataType;
+using ::ml_drift::GraphFloat32;
+using ::ml_drift::Node;
+using ::ml_drift::OperationType;
+using ::ml_drift::ReduceAttributes;
+using ::ml_drift::ReshapeAttributes;
+using ::ml_drift::Value;
+
+Value* NewValue(GraphFloat32& graph, const BHWC& shape) {
+  Value* v = graph.NewValue();
+  v->tensor.type = DataType::kFloat32;
+  v->tensor.shape = shape;
+  return v;
+}
+
+Node* AddReshape(GraphFloat32& graph, Value* in, Value* out) {
+  Node* node = graph.NewNode();
+  node->operation.type = ToString(OperationType::kReshape);
+  ReshapeAttributes attr;
+  attr.new_shape = out->tensor.shape;
+  node->operation.attributes = attr;
+  graph.AddConsumer(node->id, in->id);
+  graph.SetProducer(node->id, out->id);
+  return node;
+}
+
+Node* AddMean(GraphFloat32& graph, Value* in, Value* out, Axis axis) {
+  Node* node = graph.NewNode();
+  node->operation.type = ToString(OperationType::kMean);
+  ReduceAttributes attr;
+  attr.dims = {axis};
+  node->operation.attributes = attr;
+  graph.AddConsumer(node->id, in->id);
+  graph.SetProducer(node->id, out->id);
+  return node;
+}
+
+Node* AddConsumerNode(GraphFloat32& graph, Value* in) {
+  Node* node = graph.NewNode();
+  node->operation.type = ToString(OperationType::kAbs);
+  graph.AddConsumer(node->id, in->id);
+  graph.SetProducer(node->id, NewValue(graph, in->tensor.shape)->id);
+  return node;
+}
+
+Node* AddAbs(GraphFloat32& graph, Value* in, Value* out) {
+  Node* node = graph.NewNode();
+  node->operation.type = ToString(OperationType::kAbs);
+  graph.AddConsumer(node->id, in->id);
+  graph.SetProducer(node->id, out->id);
+  return node;
+}
+
+// The Qwen4 hyper-connection stream mean: [1, T, 4 * 2048] -> [1, T, 4, 2048]
+// -> MEAN over the streams -> [1, T, 2048], read by two ops.
+struct Pattern {
+  GraphFloat32 graph;
+  Value* x;
+  Value* y;
+  Value* m;
+  Value* out;
+};
+
+void BuildPattern(Pattern& p, BHWC y_shape = BHWC(1, 64, 4, 2048),
+                  Axis axis = Axis::kWidth) {
+  Value* in = NewValue(p.graph, BHWC(1, 1, 64, 8192));
+  p.x = NewValue(p.graph, BHWC(1, 1, 64, 8192));
+  p.y = NewValue(p.graph, y_shape);
+  BHWC m_shape = y_shape;
+  if (axis == Axis::kWidth) m_shape.w = 1;
+  if (axis == Axis::kChannels) m_shape.c = 1;
+  p.m = NewValue(p.graph, m_shape);
+  p.out = NewValue(p.graph, BHWC(1, 1, 64, m_shape.w * m_shape.c));
+  AddAbs(p.graph, in, p.x);
+  AddReshape(p.graph, p.x, p.y);
+  AddMean(p.graph, p.y, p.m, axis);
+  AddReshape(p.graph, p.m, p.out);
+  AddConsumerNode(p.graph, p.out);
+  AddConsumerNode(p.graph, p.out);
+}
+
+TEST(FuseChannelGroupMeanTest, FusesReshapeMeanReshape) {
+  Pattern p;
+  BuildPattern(p);
+  const size_t nodes_before = p.graph.nodes().size();
+  const auto y_id = p.y->id;
+  const auto m_id = p.m->id;
+
+  ASSERT_TRUE(FuseChannelGroupMean(&p.graph).ok());
+
+  EXPECT_EQ(p.graph.nodes().size(), nodes_before - 2);
+  Node* fused = p.graph.FindProducer(p.out->id);
+  ASSERT_NE(fused, nullptr);
+  EXPECT_EQ(fused->operation.type, kChannelGroupMeanType);
+  const auto& attr =
+      std::any_cast<const ChannelGroupMeanAttributes&>(
+          fused->operation.attributes);
+  EXPECT_EQ(attr.groups, 4);
+  const auto inputs = p.graph.FindInputs(fused->id);
+  ASSERT_EQ(inputs.size(), 1u);
+  EXPECT_EQ(inputs[0]->id, p.x->id);
+  EXPECT_EQ(p.graph.FindConsumers(p.x->id).size(), 1u);
+  EXPECT_EQ(p.graph.FindConsumers(p.out->id).size(), 2u);
+  EXPECT_EQ(p.graph.GetValue(y_id), nullptr);
+  EXPECT_EQ(p.graph.GetValue(m_id), nullptr);
+  // The fused node runs before the consumers of out.
+  bool seen_fused = false;
+  for (Node* node : p.graph.nodes()) {
+    if (node == fused) seen_fused = true;
+    for (Value* input : p.graph.FindInputs(node->id)) {
+      if (input->id == p.out->id) EXPECT_TRUE(seen_fused);
+    }
+  }
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsEightOrMoreGroups) {
+  // ML Drift may reduce 8 or more groups with a work-group reduction, which
+  // adds them in another order than the fused kernel.
+  Pattern p;
+  BuildPattern(p, BHWC(1, 64, 8, 1024));
+  const size_t nodes_before = p.graph.nodes().size();
+  ASSERT_TRUE(FuseChannelGroupMean(&p.graph).ok());
+  EXPECT_EQ(p.graph.nodes().size(), nodes_before);
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsVariableIntermediates) {
+  for (int which = 0; which < 2; ++which) {
+    Pattern p;
+    BuildPattern(p);
+    (which == 0 ? p.y : p.m)->tensor.is_variable_input = true;
+    const auto y_id = p.y->id;
+    const auto m_id = p.m->id;
+    const size_t nodes_before = p.graph.nodes().size();
+    ASSERT_TRUE(FuseChannelGroupMean(&p.graph).ok());
+    if (which == 0) {
+      EXPECT_EQ(p.graph.nodes().size(), nodes_before);
+      EXPECT_NE(p.graph.GetValue(y_id), nullptr);
+    } else {
+      // The second reshape stays and MEAN's output survives.
+      EXPECT_NE(p.graph.GetValue(m_id), nullptr);
+      Node* producer = p.graph.FindProducer(p.out->id);
+      ASSERT_NE(producer, nullptr);
+      EXPECT_EQ(producer->operation.type, ToString(OperationType::kReshape));
+    }
+  }
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsExportedOutput) {
+  for (int which = 0; which < 2; ++which) {
+    Pattern p;
+    BuildPattern(p);
+    if (which == 0) {
+      p.out->tensor.is_variable_input = true;
+    } else {
+      p.graph.AddKnownGraphOutput(p.out);
+    }
+    const size_t nodes_before = p.graph.nodes().size();
+    ASSERT_TRUE(FuseChannelGroupMean(&p.graph).ok());
+    EXPECT_EQ(p.graph.nodes().size(), nodes_before);
+    Node* producer = p.graph.FindProducer(p.out->id);
+    ASSERT_NE(producer, nullptr);
+    EXPECT_EQ(producer->operation.type, ToString(OperationType::kReshape));
+  }
+}
+
+TEST(FuseChannelGroupMeanTest,
+     SkipsReshapeWhoseAttributeDiffersFromItsOutput) {
+  Pattern p;
+  BuildPattern(p);
+  Node* r1 = p.graph.FindProducer(p.y->id);
+  ReshapeAttributes attr;
+  attr.new_shape = BHWC(1, 128, 2, 2048);
+  r1->operation.attributes = attr;
+  const size_t nodes_before = p.graph.nodes().size();
+  ASSERT_TRUE(FuseChannelGroupMean(&p.graph).ok());
+  EXPECT_EQ(p.graph.nodes().size(), nodes_before);
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsMeanOverChannels) {
+  Pattern p;
+  BuildPattern(p, BHWC(1, 64, 4, 2048), Axis::kChannels);
+  const size_t nodes_before = p.graph.nodes().size();
+  ASSERT_TRUE(FuseChannelGroupMean(&p.graph).ok());
+  EXPECT_EQ(p.graph.nodes().size(), nodes_before);
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsWhenGroupsDoNotSplitChannels) {
+  Pattern p;
+  // [1, T, 8192] -> [1, 2 * T, 2, 2048]: the first reshape does not split
+  // each row's channels into the groups that MEAN averages.
+  BuildPattern(p, BHWC(1, 128, 2, 2048));
+  const size_t nodes_before = p.graph.nodes().size();
+  ASSERT_TRUE(FuseChannelGroupMean(&p.graph).ok());
+  EXPECT_EQ(p.graph.nodes().size(), nodes_before);
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsWhenGroupedValueIsShared) {
+  Pattern p;
+  BuildPattern(p);
+  AddConsumerNode(p.graph, p.y);
+  const size_t nodes_before = p.graph.nodes().size();
+  ASSERT_TRUE(FuseChannelGroupMean(&p.graph).ok());
+  EXPECT_EQ(p.graph.nodes().size(), nodes_before);
+}
+
+TEST(FuseChannelGroupMeanTest, FusesSingleRowWithoutSecondReshape) {
+  // One token: MEAN's output [1, 1, 1, 2048] already has the fused output's
+  // shape, so there is no reshape after it.
+  GraphFloat32 graph;
+  Value* x = NewValue(graph, BHWC(1, 1, 1, 8192));
+  Value* y = NewValue(graph, BHWC(1, 1, 4, 2048));
+  Value* m = NewValue(graph, BHWC(1, 1, 1, 2048));
+  AddReshape(graph, x, y);
+  AddMean(graph, y, m, Axis::kWidth);
+  AddConsumerNode(graph, m);
+  ASSERT_TRUE(FuseChannelGroupMean(&graph).ok());
+  EXPECT_EQ(graph.nodes().size(), 2u);
+  Node* fused = graph.FindProducer(m->id);
+  ASSERT_NE(fused, nullptr);
+  EXPECT_EQ(fused->operation.type, kChannelGroupMeanType);
+  const auto inputs = graph.FindInputs(fused->id);
+  ASSERT_EQ(inputs.size(), 1u);
+  EXPECT_EQ(inputs[0]->id, x->id);
+  EXPECT_EQ(graph.FindConsumers(m->id).size(), 1u);
+}
+
+TEST(FuseChannelGroupMeanTest, KeepsSecondReshapeToExportedOutput) {
+  // One token with a reshape to an exported output: the first reshape and
+  // MEAN fuse into a node that writes MEAN's output, and the reshape stays.
+  GraphFloat32 graph;
+  Value* x = NewValue(graph, BHWC(1, 1, 1, 8192));
+  Value* y = NewValue(graph, BHWC(1, 1, 4, 2048));
+  Value* m = NewValue(graph, BHWC(1, 1, 1, 2048));
+  Value* out = NewValue(graph, BHWC(1, 1, 1, 2048));
+  AddReshape(graph, x, y);
+  AddMean(graph, y, m, Axis::kWidth);
+  AddReshape(graph, m, out);
+  graph.AddKnownGraphOutput(out);
+  ASSERT_TRUE(FuseChannelGroupMean(&graph).ok());
+  ASSERT_EQ(graph.nodes().size(), 2u);
+  Node* fused = graph.FindProducer(m->id);
+  ASSERT_NE(fused, nullptr);
+  EXPECT_EQ(fused->operation.type, kChannelGroupMeanType);
+  Node* reshape = graph.FindProducer(out->id);
+  ASSERT_NE(reshape, nullptr);
+  EXPECT_EQ(reshape->operation.type, ToString(OperationType::kReshape));
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsWithoutSecondReshapeForManyRows) {
+  GraphFloat32 graph;
+  Value* x = NewValue(graph, BHWC(1, 1, 64, 8192));
+  Value* y = NewValue(graph, BHWC(1, 64, 4, 2048));
+  Value* m = NewValue(graph, BHWC(1, 64, 1, 2048));
+  AddReshape(graph, x, y);
+  AddMean(graph, y, m, Axis::kWidth);
+  AddConsumerNode(graph, m);
+  ASSERT_TRUE(FuseChannelGroupMean(&graph).ok());
+  EXPECT_EQ(graph.nodes().size(), 3u);
+}
+
+}  // namespace
+}  // namespace litert::ml_drift
