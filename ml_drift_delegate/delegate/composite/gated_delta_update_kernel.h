@@ -76,10 +76,24 @@ absl::StatusOr<std::unique_ptr<::ml_drift::GPUOperation>>
 CreateGatedDeltaNetPrep(const ::ml_drift::OperationDef& definition,
                         const GatedDeltaNetAttributes& attr);
 
-// Override the automatic choice between the two subgroup prefill kernels.
-// An explicit choice requires wave ops; kPacked also requires its native shape,
-// precision and subgroup width.
-enum class GdnPrefillWaveKernel { kAuto, kGeneric, kPacked };
+// Which subgroup shader CreateGatedDeltaNetRecurrence uses for the recurrence.
+// With `use_wave_ops`, every value first needs a GPU with 32-lane wave
+// shuffles; without them CreateGatedDeltaNetRecurrence returns
+// UnimplementedError.
+enum class GdnPrefillWaveKernel {
+  // kPacked when all of its requirements below hold; otherwise the generic
+  // wave shader if `use_wave_ops`, else the 64-thread workgroup-memory shader.
+  kAuto,
+  // The generic wave shader: one 32-lane SIMD-group per four value slices.
+  // Requires `use_wave_ops`; returns UnimplementedError otherwise.
+  kGeneric,
+  // The packed shader: two 32-lane SIMD-groups per four value slices, with
+  // four lanes per value row. Currently Metal only, with a wave size of 32,
+  // and only for `use_wave_ops`, seq_len > 1, head_k_dim == 128,
+  // head_v_dim == 128 and a kFloat32 or kFloat16 conv_out; returns
+  // UnimplementedError otherwise.
+  kPacked,
+};
 
 // Recurrence for any number of tokens T, with the subgroup shader if
 // `use_wave_ops`, otherwise with 64-thread workgroup-memory reductions.

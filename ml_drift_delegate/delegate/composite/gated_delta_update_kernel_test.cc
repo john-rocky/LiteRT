@@ -547,15 +547,13 @@ TEST_P(GatedDeltaNetTest, WaveRecurrenceAndNorm) {
   ASSERT_OK(status);
 }
 
-void CheckPackedPrefillAndFollowingDecode(
-    ::ml_drift::CalculationsPrecision precision,
-    ::ml_drift::TensorStorageType storage) {
+TEST_P(GatedDeltaNetTest, PackedPrefillAndFollowingDecode) {
   const auto& info = exec_env->GetGpuInfo();
   if (!info.IsApiMetal() || !info.IsWaveSizeEqualTo32()) {
     GTEST_SKIP() << "Requires 32-lane Metal SIMD-groups.";
   }
 
-  const auto type = ::ml_drift::DeduceDataTypeFromPrecision(precision);
+  const auto type = ::ml_drift::DeduceDataTypeFromPrecision(precision());
   // The reference uses half-rounded inputs; only the gated output rounds again.
   const float output_tol =
       type == ::ml_drift::DataType::kFloat16 ? 5e-3f : 1e-3f;
@@ -585,7 +583,7 @@ void CheckPackedPrefillAndFollowingDecode(
       SCOPED_TRACE(kernel == GdnPrefillWaveKernel::kGeneric ? "generic"
                                                             : "packed");
       GdnOutputs gpu, gpu_decode;
-      ASSERT_OK(ExecuteGatedDeltaNet(*exec_env, precision, storage,
+      ASSERT_OK(ExecuteGatedDeltaNet(*exec_env, precision(), storage(),
                                      GdnKernels::kWaveRecurrence, prefill, in,
                                      &gpu, kernel));
       ASSERT_OK(CheckOutputs(ref, gpu, /*check_raw=*/true, output_tol));
@@ -605,7 +603,7 @@ void CheckPackedPrefillAndFollowingDecode(
         ASSERT_OK(CheckAllNear("masked state", in.state, gpu.state, 0.0f));
       }
       next.state = gpu.state;
-      ASSERT_OK(ExecuteGatedDeltaNet(*exec_env, precision, storage,
+      ASSERT_OK(ExecuteGatedDeltaNet(*exec_env, precision(), storage(),
                                      GdnKernels::kWaveDecode, decode, next,
                                      &gpu_decode));
       ASSERT_OK(CheckOutputs(decode_ref, gpu_decode, /*check_raw=*/false,
@@ -620,16 +618,6 @@ void CheckPackedPrefillAndFollowingDecode(
       }
     }
   }
-}
-
-TEST_P(GatedDeltaNetTest, PackedPrefillAndFollowingDecode) {
-  if (precision() != ::ml_drift::CalculationsPrecision::kF32) GTEST_SKIP();
-  CheckPackedPrefillAndFollowingDecode(precision(), storage());
-}
-
-TEST_P(GatedDeltaNetTest, PackedFp16PrefillAndFollowingDecode) {
-  if (precision() != ::ml_drift::CalculationsPrecision::kF16) GTEST_SKIP();
-  CheckPackedPrefillAndFollowingDecode(precision(), storage());
 }
 
 TEST_P(GatedDeltaNetTest, SharedMemoryRecurrenceAndNorm) {
@@ -806,6 +794,12 @@ TEST(GatedDeltaNetCodegenTest, PrefillWaveSelection) {
               dv == 128) {
             ASSERT_OK(packed.status());
             EXPECT_EQ(automatic->code_, (*packed)->code_);
+            EXPECT_NE((*packed)->code_, generic->code_);
+            // Only the packed shader has this helper; empty code passes the
+            // two comparisons above and AssembleCode.
+            EXPECT_TRUE(
+                absl::StrContains((*packed)->code_, "TransposeStateTile"));
+            ASSERT_OK((*packed)->AssembleCode(info));
             EXPECT_EQ(automatic->work_group_size_.x, 64);
           } else {
             EXPECT_TRUE(absl::IsUnimplemented(packed.status()));

@@ -1724,6 +1724,13 @@ STATE_WRITE_OUT_STEP
 
 // Two SIMD-groups each update eight value rows. Four lanes share one row,
 // with each lane accumulating the K blocks of two adjacent generic wave lanes.
+//
+// Metal only. Although written with UCL wrappers, this shader uses constructs
+// that only the Metal lowering accepts: inline helper functions (the GLSL and
+// WebGPU lowerings cannot lower C function declarations), [] indexing on
+// float4 and float2 (not valid OpenCL C) and #pragma unroll (rejected by
+// WebGPU). CreateGatedDeltaNetRecurrence selects it only when
+// gpu_info.IsApiMetal(); port these constructs before relaxing that check.
 constexpr char kGatedDeltaNetPackedPrefillShader[] = R"(
 #pragma OPENCL EXTENSION ucl_wave_simd: enable
 // Exchange four K components for four V components (or vice versa).
@@ -2417,6 +2424,7 @@ CreateGatedDeltaNetRecurrence(const ::ml_drift::OperationDef& definition,
         "value_dim].");
   }
 
+  // The packed shader is Metal only: see kGatedDeltaNetPackedPrefillShader.
   const bool packed_supported =
       use_wave_ops && dims.seq_len > 1 && gpu_info.IsApiMetal() &&
       gpu_info.IsWaveSizeEqualTo32() &&
