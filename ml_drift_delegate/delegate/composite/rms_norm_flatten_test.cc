@@ -209,6 +209,35 @@ TEST(FuseRmsNormFlattenTest, SkipsReshapeWhoseAttributeDiffersFromItsOutput) {
   ExpectUnchanged(p);
 }
 
+TEST(FuseRmsNormFlattenTest, SkipsReshapeThatSplitsRowsUnevenly) {
+  // 6 rows cannot become 4 rows of one token each, though 6 / 4 == 1.
+  Pattern p;
+  BuildPattern(p, BHWC(6, 1, 4, 8), BHWC(4, 1, 1, 32), /*scale_size=*/8);
+  ExpectUnchanged(p);
+}
+
+TEST(FuseRmsNormFlattenTest, SkipsNormWithoutRmsNormAttributes) {
+  Pattern p;
+  BuildPattern(p);
+  p.norm->operation.attributes = ReshapeAttributes();
+  ExpectUnchanged(p);
+}
+
+TEST(FuseRmsNormFlattenTest, SkipsReshapeWithoutReshapeAttributes) {
+  Pattern p;
+  BuildPattern(p);
+  p.graph.FindProducer(p.out->id)->operation.attributes = RmsNormAttributes();
+  ExpectUnchanged(p);
+}
+
+TEST(FuseRmsNormFlattenTest, SkipsReshapeWithTwoInputs) {
+  Pattern p;
+  BuildPattern(p);
+  Value* shape = NewValue(p.graph, BHWC(1, 1, 1, 4));
+  p.graph.AddConsumer(p.graph.FindProducer(p.out->id)->id, shape->id);
+  ExpectUnchanged(p);
+}
+
 TEST(CreateRmsNormFlattenFromNodeTest, RejectsNullModelBuilder) {
   Pattern p;
   BuildPattern(p);
