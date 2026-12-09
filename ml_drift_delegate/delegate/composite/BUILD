@@ -902,11 +902,15 @@ cc_test(
     srcs = ["channel_group_mean_test.cc"],
     deps = [
         ":channel_group_mean",
+        "@com_google_absl//absl/status",
         "@com_google_googletest//:gtest_main",
         "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
         "@ml_drift//ml_drift/common:model",
         "@ml_drift//ml_drift/common:operations",
         "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
     ],
 )
 

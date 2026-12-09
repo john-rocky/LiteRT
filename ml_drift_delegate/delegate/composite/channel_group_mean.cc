@@ -192,6 +192,7 @@ absl::Status FuseChannelGroupMean(GraphFloat32* graph) {
     // In BHWC order, y[0, h * W + w, g, c] is x[0, h, w, g * C + c] and
     // out[0, h, w, c] is m[0, h * W + w, 0, c].
     if (xs.b != 1 || ys.b != 1 || ms.b != 1 || os.b != 1) continue;
+    if (xs.h <= 0 || xs.w <= 0 || channels <= 0) continue;
     if (groups < 2 || groups > kMaxGroups || channels % 4 != 0 ||
         xs.c != int64_t{groups} * channels) {
       continue;
@@ -230,7 +231,12 @@ absl::Status FuseChannelGroupMean(GraphFloat32* graph) {
 absl::Status CreateChannelGroupMeanFromNode(
     const std::vector<Value*>& inputs, const std::vector<Value*>& outputs,
     const Node& node, ::ml_drift::GpuModelBuilder* model_builder) {
-  if (inputs.size() != 1 || outputs.size() != 1) {
+  if (model_builder == nullptr) {
+    return absl::InvalidArgumentError(
+        "channel_group_mean has no model builder.");
+  }
+  if (inputs.size() != 1 || outputs.size() != 1 || inputs[0] == nullptr ||
+      outputs[0] == nullptr) {
     return absl::InvalidArgumentError(
         "channel_group_mean expects one input and one output.");
   }
@@ -241,8 +247,22 @@ absl::Status CreateChannelGroupMeanFromNode(
         "channel_group_mean has no valid attributes.");
   }
   ABSL_ASSIGN_OR_RETURN(auto src, model_builder->GetTensor(inputs[0]->id));
+  // The kernel reads and writes by (X, Y, S), which a linear layout does not
+  // have. The output can be swapped for a predefined descriptor, so check the
+  // one registered for it too.
+  ABSL_ASSIGN_OR_RETURN(auto registered_dst,
+                        model_builder->GetTensor(outputs[0]->id));
+  if (src.tensor_desc.GetLayout() == ::ml_drift::Layout::kLinear ||
+      registered_dst.tensor_desc.GetLayout() == ::ml_drift::Layout::kLinear) {
+    return absl::UnimplementedError(
+        "channel_group_mean does not support Layout::kLinear.");
+  }
   const BHWC src_shape = src.tensor_desc.GetBHWCShape();
   const BHWC dst_shape = outputs[0]->tensor.shape;
+  if (dst_shape.h <= 0 || dst_shape.w <= 0 || dst_shape.c <= 0) {
+    return absl::InvalidArgumentError(
+        "channel_group_mean expects a nonempty output shape.");
+  }
   if (src_shape.b != 1 || dst_shape.b != 1 || src_shape.h != dst_shape.h ||
       src_shape.w != dst_shape.w || dst_shape.c % 4 != 0 ||
       src_shape.c != int64_t{attr->groups} * dst_shape.c) {

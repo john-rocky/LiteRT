@@ -18,10 +18,14 @@
 #include <set>
 
 #include "testing/base/public/gunit.h"
+#include "absl/status/status.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
+#include "ml_drift/common/gpu_info.h"  // from @ml_drift
+#include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 
 namespace litert::ml_drift {
 namespace {
@@ -286,6 +290,99 @@ TEST(FuseChannelGroupMeanTest, SkipsWithoutSecondReshapeForManyRows) {
   AddConsumerNode(graph, m);
   ASSERT_TRUE(FuseChannelGroupMean(&graph).ok());
   EXPECT_EQ(graph.nodes().size(), 3u);
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsEmptyTensors) {
+  // No rows: y [1, 0, 2, 4] from x [1, 1, 0, 8].
+  // No channels: y [1, 4, 2, 0] from x [1, 1, 4, 0].
+  const BHWC shapes[2][4] = {
+      {BHWC(1, 1, 0, 8), BHWC(1, 0, 2, 4), BHWC(1, 0, 1, 4), BHWC(1, 1, 0, 4)},
+      {BHWC(1, 1, 4, 0), BHWC(1, 4, 2, 0), BHWC(1, 4, 1, 0), BHWC(1, 1, 4, 0)},
+  };
+  for (const auto& s : shapes) {
+    GraphFloat32 graph;
+    Value* in = NewValue(graph, s[0]);
+    Value* x = NewValue(graph, s[0]);
+    Value* y = NewValue(graph, s[1]);
+    Value* m = NewValue(graph, s[2]);
+    Value* out = NewValue(graph, s[3]);
+    AddAbs(graph, in, x);
+    AddReshape(graph, x, y);
+    AddMean(graph, y, m, Axis::kWidth);
+    AddReshape(graph, m, out);
+    AddConsumerNode(graph, out);
+    const size_t nodes_before = graph.nodes().size();
+    ASSERT_TRUE(FuseChannelGroupMean(&graph).ok());
+    EXPECT_EQ(graph.nodes().size(), nodes_before);
+  }
+}
+
+::ml_drift::TensorDescriptor MakeDesc(const BHWC& shape,
+                                      ::ml_drift::Layout layout) {
+  ::ml_drift::TensorDescriptor desc(DataType::kFloat32,
+                                    ::ml_drift::TensorStorageType::kBuffer,
+                                    layout);
+  desc.SetBHWCShape(shape);
+  return desc;
+}
+
+TEST(CreateChannelGroupMeanFromNodeTest, RejectsMissingBuilderAndValues) {
+  GraphFloat32 graph;
+  Value* in = NewValue(graph, BHWC(1, 1, 4, 8));
+  Value* out = NewValue(graph, BHWC(1, 1, 4, 4));
+  Node node{/*id=*/0, {}};
+  node.operation.type = kChannelGroupMeanType;
+  ChannelGroupMeanAttributes attr;
+  attr.groups = 2;
+  node.operation.attributes = attr;
+  ::ml_drift::GpuInfo gpu_info;
+  gpu_info.gpu_api = ::ml_drift::GpuApi::kOpenCl;
+  ::ml_drift::GpuModelBuilder builder(gpu_info, {});
+
+  EXPECT_EQ(CreateChannelGroupMeanFromNode({in}, {out}, node, nullptr).code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      CreateChannelGroupMeanFromNode({nullptr}, {out}, node, &builder).code(),
+      absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(
+      CreateChannelGroupMeanFromNode({in}, {nullptr}, node, &builder).code(),
+      absl::StatusCode::kInvalidArgument);
+}
+
+TEST(CreateChannelGroupMeanFromNodeTest, RejectsLinearLayoutAndEmptyOutput) {
+  Node node{/*id=*/0, {}};
+  node.operation.type = kChannelGroupMeanType;
+  ChannelGroupMeanAttributes attr;
+  attr.groups = 2;
+  node.operation.attributes = attr;
+  ::ml_drift::GpuInfo gpu_info;
+  gpu_info.gpu_api = ::ml_drift::GpuApi::kOpenCl;
+  struct Case {
+    ::ml_drift::Layout src_layout;
+    ::ml_drift::Layout out_layout;
+    BHWC out_shape;
+    absl::StatusCode code;
+  };
+  const Case cases[] = {
+      {::ml_drift::Layout::kLinear, ::ml_drift::Layout::kHWC,
+       BHWC(1, 1, 4, 4), absl::StatusCode::kUnimplemented},
+      {::ml_drift::Layout::kHWC, ::ml_drift::Layout::kLinear,
+       BHWC(1, 1, 4, 4), absl::StatusCode::kUnimplemented},
+      {::ml_drift::Layout::kHWC, ::ml_drift::Layout::kHWC, BHWC(1, 1, 4, 0),
+       absl::StatusCode::kInvalidArgument},
+  };
+  for (const Case& c : cases) {
+    ::ml_drift::GpuModelBuilder builder(gpu_info, {});
+    auto src = builder.AddTensor(MakeDesc(BHWC(1, 1, 4, 8), c.src_layout));
+    auto dst = builder.AddTensor(MakeDesc(BHWC(1, 1, 4, 4), c.out_layout));
+    Value in{static_cast<::ml_drift::ValueId>(src.id), {}, {}};
+    in.tensor.shape = BHWC(1, 1, 4, 8);
+    Value out{static_cast<::ml_drift::ValueId>(dst.id), {}, {}};
+    out.tensor.shape = c.out_shape;
+    EXPECT_EQ(
+        CreateChannelGroupMeanFromNode({&in}, {&out}, node, &builder).code(),
+        c.code);
+  }
 }
 
 }  // namespace
