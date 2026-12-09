@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include <cmath>
-#include <set>
 #include <utility>
 #include <vector>
 
@@ -31,6 +30,7 @@
 #include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/testing_util.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
