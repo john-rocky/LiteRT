@@ -927,12 +927,39 @@ cc_test(
     srcs = ["rms_norm_flatten_test.cc"],
     deps = [
         ":rms_norm_flatten",
+        "@com_google_absl//absl/status",
         "@com_google_googletest//:gtest_main",
         "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
         "@ml_drift//ml_drift/common:model",
         "@ml_drift//ml_drift/common:operations",
         "@ml_drift//ml_drift/common:shape",
         "@ml_drift//ml_drift/common:tensor",
+    ],
+)
+
+mld_kernel_test(
+    name = "rms_norm_flatten_kernel_test",
+    srcs = ["rms_norm_flatten_kernel_test.cc"],
+    platforms = ["opencl"],
+    deps = [
+        ":litert_op_selector",
+        ":rms_norm_flatten",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_info",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:precision",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common:tensor",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/common/task:testing_util",
     ],
 )
 

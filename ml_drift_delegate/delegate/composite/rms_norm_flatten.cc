@@ -92,7 +92,9 @@ bool IsNotExported(const GraphFloat32& graph, const Value* value) {
 
 // x [B, H, G, C] -> out with the same rows (B * H) and G * C channels.
 bool IsFlatten(const BHWC& x, const BHWC& out) {
-  if (x.w < 2 || x.c % 4 != 0 || out.c != int64_t{x.w} * x.c) return false;
+  if (x.w < 2 || x.c <= 0 || x.c % 4 != 0 || out.c != int64_t{x.w} * x.c) {
+    return false;
+  }
   if (x.b <= 0 || x.h <= 0 || out.b <= 0 || out.h <= 0 || out.w <= 0) {
     return false;
   }
@@ -343,9 +345,20 @@ absl::Status FuseRmsNormFlatten(GraphFloat32* graph) {
 absl::Status CreateRmsNormFlattenFromNode(
     const std::vector<Value*>& inputs, const std::vector<Value*>& outputs,
     const Node& node, ::ml_drift::GpuModelBuilder* model_builder) {
-  if (inputs.size() != 1 || outputs.size() != 1) {
+  if (model_builder == nullptr) {
+    return absl::InvalidArgumentError("rms_norm_flatten has no model builder.");
+  }
+  if (inputs.size() != 1 || outputs.size() != 1 || inputs[0] == nullptr ||
+      outputs[0] == nullptr) {
     return absl::InvalidArgumentError(
         "rms_norm_flatten expects one input and one output.");
+  }
+  // The output is built with the input's data type, as FuseRmsNormFlatten
+  // guarantees.
+  const DataType type = inputs[0]->tensor.type;
+  if (!IsPlainFloat(inputs[0], type) || !IsPlainFloat(outputs[0], type)) {
+    return absl::InvalidArgumentError(
+        "rms_norm_flatten expects a float input and output of the same type.");
   }
   const auto* attr =
       std::any_cast<RmsNormAttributes>(&node.operation.attributes);
@@ -354,6 +367,17 @@ absl::Status CreateRmsNormFlattenFromNode(
         "rms_norm_flatten has no RmsNormAttributes.");
   }
   ABSL_ASSIGN_OR_RETURN(auto src, model_builder->GetTensor(inputs[0]->id));
+  const DataType src_type = src.tensor_desc.GetDataType();
+  if (src_type != DataType::kFloat32 && src_type != DataType::kFloat16) {
+    return absl::InvalidArgumentError(
+        "rms_norm_flatten expects a float32 or float16 input tensor.");
+  }
+  ABSL_ASSIGN_OR_RETURN(auto registered_dst,
+                        model_builder->GetTensor(outputs[0]->id));
+  if (registered_dst.tensor_desc.GetDataType() != src_type) {
+    return absl::InvalidArgumentError(
+        "rms_norm_flatten expects an output tensor of the input's type.");
+  }
   const BHWC src_shape = src.tensor_desc.GetBHWCShape();
   const BHWC dst_shape = outputs[0]->tensor.shape;
   if (!IsFlatten(src_shape, dst_shape) ||

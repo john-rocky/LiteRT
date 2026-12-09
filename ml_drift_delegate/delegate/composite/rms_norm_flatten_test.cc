@@ -17,7 +17,10 @@
 #include <vector>
 
 #include "testing/base/public/gunit.h"
+#include "absl/status/status.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
+#include "ml_drift/common/gpu_info.h"  // from @ml_drift
+#include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
@@ -28,6 +31,8 @@ namespace {
 
 using ::ml_drift::BHWC;
 using ::ml_drift::DataType;
+using ::ml_drift::GpuInfo;
+using ::ml_drift::GpuModelBuilder;
 using ::ml_drift::GraphFloat32;
 using ::ml_drift::Linear;
 using ::ml_drift::Node;
@@ -152,6 +157,12 @@ TEST(FuseRmsNormFlattenTest, SkipsWhenChannelsAreNotWholeSlices) {
   ExpectUnchanged(p);
 }
 
+TEST(FuseRmsNormFlattenTest, SkipsZeroChannels) {
+  Pattern p;
+  BuildPattern(p, BHWC(1, 1, 4, 0), BHWC(1, 1, 1, 0), /*scale_size=*/0);
+  ExpectUnchanged(p);
+}
+
 TEST(FuseRmsNormFlattenTest, SkipsWhenScaleDoesNotMatchChannels) {
   Pattern p;
   BuildPattern(p, BHWC(64, 1, 4, 2048), BHWC(64, 1, 1, 8192),
@@ -196,6 +207,50 @@ TEST(FuseRmsNormFlattenTest, SkipsReshapeWhoseAttributeDiffersFromItsOutput) {
   attr.new_shape = BHWC(1, 1, 64, 8192);
   reshape->operation.attributes = attr;
   ExpectUnchanged(p);
+}
+
+TEST(CreateRmsNormFlattenFromNodeTest, RejectsNullModelBuilder) {
+  Pattern p;
+  BuildPattern(p);
+  ExpectFused(p);
+  EXPECT_EQ(CreateRmsNormFlattenFromNode(p.graph.FindInputs(p.norm->id),
+                                         p.graph.FindOutputs(p.norm->id),
+                                         *p.norm, /*model_builder=*/nullptr)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
+TEST(CreateRmsNormFlattenFromNodeTest, RejectsNullValues) {
+  Pattern p;
+  BuildPattern(p);
+  ExpectFused(p);
+  GpuInfo gpu_info;
+  gpu_info.gpu_api = ::ml_drift::GpuApi::kOpenCl;
+  GpuModelBuilder builder(gpu_info, {});
+  EXPECT_EQ(CreateRmsNormFlattenFromNode({nullptr},
+                                         p.graph.FindOutputs(p.norm->id),
+                                         *p.norm, &builder)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(CreateRmsNormFlattenFromNode(p.graph.FindInputs(p.norm->id),
+                                         {nullptr}, *p.norm, &builder)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
+TEST(CreateRmsNormFlattenFromNodeTest, RejectsOutputOfAnotherType) {
+  Pattern p;
+  BuildPattern(p);
+  ExpectFused(p);
+  p.out->tensor.type = DataType::kFloat16;
+  GpuInfo gpu_info;
+  gpu_info.gpu_api = ::ml_drift::GpuApi::kOpenCl;
+  GpuModelBuilder builder(gpu_info, {});
+  EXPECT_EQ(CreateRmsNormFlattenFromNode(p.graph.FindInputs(p.norm->id),
+                                         p.graph.FindOutputs(p.norm->id),
+                                         *p.norm, &builder)
+                .code(),
+            absl::StatusCode::kInvalidArgument);
 }
 
 }  // namespace
