@@ -20,12 +20,20 @@
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
+#include "ml_drift/common/gpu_info.h"  // from @ml_drift
+#include "ml_drift/common/gpu_model.h"  // from @ml_drift
 #include "ml_drift/common/kernel_info.h"  // from @ml_drift
+#include "ml_drift/common/model.h"  // from @ml_drift
+#include "ml_drift/common/operations.h"  // from @ml_drift
+#include "ml_drift/common/precision.h"  // from @ml_drift
+#include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
+#include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/tuning_type.h"  // from @ml_drift
 #include "ml_drift/common/transformations/model_transformations.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/composite/custom_transformations.h"
 #include "ml_drift_delegate/delegate/composite/router_topk_test_graph.h"
+#include "ml_drift_delegate/delegate/delegate_options.h"
 #include "ml_drift_delegate/tflite/model_builder_internal.h"
 #include "ml_drift_delegate/tflite/object_reader.h"
 #include "ml_drift_delegate/tflite/stub_tflite_context.h"

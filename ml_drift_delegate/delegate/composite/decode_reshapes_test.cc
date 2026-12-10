@@ -20,6 +20,13 @@
 #include <vector>
 
 #include "testing/base/public/gunit.h"
+#include "absl/algorithm/container.h"  // from @com_google_absl
+#include "ml_drift/common/gpu_info.h"  // from @ml_drift
+#include "ml_drift/common/gpu_model.h"  // from @ml_drift
+#include "ml_drift/common/model.h"  // from @ml_drift
+#include "ml_drift/common/operations.h"  // from @ml_drift
+#include "ml_drift/common/precision.h"  // from @ml_drift
+#include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/composite/decode_reshapes_test_graph.h"
 
 namespace litert::ml_drift::testing {
@@ -227,10 +234,8 @@ TEST(DecodeReshapes, RemovesDispatchesInMetalLowering) {
             std::count(old_names.begin(), old_names.end(), "reshape"));
         if (pattern == Pattern::kTopK) {
           for (const std::string step : {"top_k step 0", "top_k step 1"}) {
-            const auto old_pos =
-                std::find(old_names.begin(), old_names.end(), step);
-            const auto new_pos =
-                std::find(new_names.begin(), new_names.end(), step);
+            const auto old_pos = absl::c_find(old_names, step);
+            const auto new_pos = absl::c_find(new_names, step);
             ASSERT_NE(old_pos, old_names.end());
             ASSERT_NE(new_pos, new_names.end());
             const auto& old_step = old_model.nodes[old_pos - old_names.begin()];

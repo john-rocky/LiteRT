@@ -26,7 +26,9 @@
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
+#include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/kernel_info.h"  // from @ml_drift
+#include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
@@ -360,7 +362,8 @@ absl::Status CreateRouterTopKFromNode(const std::vector<Value*>& inputs,
       weights.tensor_desc.GetDataType() == DataType::kFloat16
           ? ::ml_drift::kMaxHalf
           : std::numeric_limits<float>::max();
-  op->args_.AddFloat("min_value", -max_value, weights.tensor_desc.GetDataType());
+  op->args_.AddFloat("min_value", -max_value,
+                     weights.tensor_desc.GetDataType());
   op->code_ = kRouterCode;
   builder->AddGpuOperation({logits}, {weights, ids}, std::move(op),
                            "router_topk");

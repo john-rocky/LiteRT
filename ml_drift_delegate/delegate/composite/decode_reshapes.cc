@@ -26,7 +26,10 @@
 #include "absl/status/status.h"                  // from @com_google_absl
 #include "absl/status/status_macros.h"           // from @com_google_absl
 #include "ml_drift/common/data_type.h"           // from @ml_drift
+#include "ml_drift/common/gpu_info.h"            // from @ml_drift
+#include "ml_drift/common/gpu_model_builder.h"   // from @ml_drift
 #include "ml_drift/common/kernels/top_k.h"       // from @ml_drift
+#include "ml_drift/common/model.h"               // from @ml_drift
 #include "ml_drift/common/operations.h"          // from @ml_drift
 #include "ml_drift/common/shape.h"               // from @ml_drift
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
