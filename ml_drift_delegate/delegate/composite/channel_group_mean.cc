@@ -257,11 +257,22 @@ absl::Status CreateChannelGroupMeanFromNode(
     return absl::UnimplementedError(
         "channel_group_mean does not support Layout::kLinear.");
   }
+  if (src.tensor_desc.HasAxis(::ml_drift::Axis::kDepth) ||
+      registered_dst.tensor_desc.HasAxis(::ml_drift::Axis::kDepth)) {
+    return absl::UnimplementedError(
+        "channel_group_mean does not support a depth axis.");
+  }
   const BHWC src_shape = src.tensor_desc.GetBHWCShape();
   const BHWC dst_shape = outputs[0]->tensor.shape;
   if (dst_shape.h <= 0 || dst_shape.w <= 0 || dst_shape.c <= 0) {
     return absl::InvalidArgumentError(
         "channel_group_mean expects a nonempty output shape.");
+  }
+  // The kernel writes dst_shape; a registered output tensor of another shape
+  // would be written out of its bounds or left partly unwritten.
+  if (registered_dst.tensor_desc.GetBHWCShape() != dst_shape) {
+    return absl::InvalidArgumentError(
+        "channel_group_mean: the registered output tensor has another shape.");
   }
   if (src_shape.b != 1 || dst_shape.b != 1 || src_shape.h != dst_shape.h ||
       src_shape.w != dst_shape.w || dst_shape.c % 4 != 0 ||

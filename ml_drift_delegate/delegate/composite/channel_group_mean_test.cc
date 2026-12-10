@@ -317,6 +317,35 @@ TEST(FuseChannelGroupMeanTest, SkipsEmptyTensors) {
   }
 }
 
+TEST(FuseChannelGroupMeanTest, SkipsGroupedValueWithoutProducer) {
+  // y [1, 64, 4, 2048] is a graph input with one consumer, so there is no
+  // first reshape to fuse.
+  GraphFloat32 graph;
+  Value* y = NewValue(graph, BHWC(1, 64, 4, 2048));
+  Value* m = NewValue(graph, BHWC(1, 64, 1, 2048));
+  Value* out = NewValue(graph, BHWC(1, 1, 64, 2048));
+  AddMean(graph, y, m, Axis::kWidth);
+  AddReshape(graph, m, out);
+  AddConsumerNode(graph, out);
+  const size_t nodes_before = graph.nodes().size();
+  ASSERT_TRUE(FuseChannelGroupMean(&graph).ok());
+  EXPECT_EQ(graph.nodes().size(), nodes_before);
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsNodesWithoutAttributes) {
+  for (int which = 0; which < 2; ++which) {
+    Pattern p;
+    BuildPattern(p);
+    Node* node = which == 0 ? p.graph.FindProducer(p.y->id)
+                            : p.graph.FindProducer(p.m->id);
+    ASSERT_NE(node, nullptr);
+    node->operation.attributes = std::any();
+    const size_t nodes_before = p.graph.nodes().size();
+    ASSERT_TRUE(FuseChannelGroupMean(&p.graph).ok());
+    EXPECT_EQ(p.graph.nodes().size(), nodes_before);
+  }
+}
+
 ::ml_drift::TensorDescriptor MakeDesc(const BHWC& shape,
                                       ::ml_drift::Layout layout) {
   ::ml_drift::TensorDescriptor desc(DataType::kFloat32,
@@ -369,6 +398,9 @@ TEST(CreateChannelGroupMeanFromNodeTest, RejectsLinearLayoutAndEmptyOutput) {
       {::ml_drift::Layout::kHWC, ::ml_drift::Layout::kLinear,
        BHWC(1, 1, 4, 4), absl::StatusCode::kUnimplemented},
       {::ml_drift::Layout::kHWC, ::ml_drift::Layout::kHWC, BHWC(1, 1, 4, 0),
+       absl::StatusCode::kInvalidArgument},
+      // The registered output is [1, 1, 4, 4]; the node's output differs.
+      {::ml_drift::Layout::kHWC, ::ml_drift::Layout::kHWC, BHWC(1, 1, 2, 4),
        absl::StatusCode::kInvalidArgument},
   };
   for (const Case& c : cases) {
