@@ -4374,9 +4374,14 @@ class PadAxesTest : public testing::Test {
  protected:
   absl::Status IsSupported(const std::vector<int>& input,
                            const std::vector<int32_t>& paddings,
-                           const std::vector<int>& output) {
+                           const std::vector<int>& output,
+                           TfLiteBuiltinOperator op = kTfLiteBuiltinPad) {
     context_ = std::make_unique<StubTfLiteContext>(
-        kTfLiteBuiltinPad, /*op_version=*/2, /*num_inputs=*/2, input);
+        op, /*op_version=*/2, /*num_inputs=*/2, input);
+    if (op == kTfLiteBuiltinMirrorPad) {
+      static_cast<TfLiteMirrorPaddingParams*>(context_->node()->builtin_data)
+          ->mode = kTfLiteMirrorPaddingReflect;
+    }
     context_->ChangeTensorShape(2, {static_cast<int>(paddings.size()) / 2, 2});
     context_->SetTensorType(2, kTfLiteInt32, kTfLiteMmapRo);
     std::memcpy(context_->tensor(2)->data.i32, paddings.data(),
@@ -4444,6 +4449,25 @@ TEST_F(PadAxesTest, Rank4) {
 // A tensor of batch 1 has no batch axis on the GPU.
 TEST_F(PadAxesTest, BatchOfBatchOneIsNotSupported) {
   EXPECT_FALSE(IsSupported({1, 32, 4}, {1, 1, 0, 0, 0, 0}, {3, 32, 4}).ok());
+}
+
+// The paddings are checked by value, as on the IrModel path.
+TEST_F(PadAxesTest, BadPaddingValuesAreNotSupported) {
+  // A negative padding.
+  EXPECT_FALSE(IsSupported({4, 8, 2}, {0, 0, -1, 0, 0, 0}, {4, 7, 2}).ok());
+  // An empty input dimension.
+  EXPECT_FALSE(IsSupported({4, 0, 2}, {0, 0, 1, 0, 0, 0}, {4, 1, 2}).ok());
+  // A batch padding of a batch-1 tensor whose output still reads batch 1.
+  EXPECT_FALSE(IsSupported({1, 32, 4}, {1, 0, 0, 0, 0, 0}, {1, 32, 4}).ok());
+}
+
+TEST_F(PadAxesTest, MirrorPadMustBeSmallerThanTheDimension) {
+  EXPECT_TRUE(IsSupported({4, 8, 2}, {0, 0, 7, 0, 0, 0}, {4, 15, 2},
+                          kTfLiteBuiltinMirrorPad)
+                  .ok());
+  EXPECT_FALSE(IsSupported({4, 8, 2}, {0, 0, 8, 0, 0, 0}, {4, 16, 2},
+                           kTfLiteBuiltinMirrorPad)
+                   .ok());
 }
 
 TEST(AveragePooling2DOperationParserTest, TestIsSupported) {

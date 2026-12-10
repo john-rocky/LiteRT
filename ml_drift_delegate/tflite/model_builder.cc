@@ -4907,15 +4907,30 @@ class PadOperationParser : public TFLiteOperationParser {
       return absl::InvalidArgumentError(
           "Paddings tensor has unexpected shape.");
     }
+    // The value checks of IsPadSupported of the IrModel path; the output shape
+    // is TFLite's to check.
     for (int i = 0; i < paddings.shape.h; ++i) {
       ABSL_RETURN_IF_ERROR(PreCheckAxisFromIndex(*input, i));
+      const int32_t pad_before = paddings.data[2 * i];
+      const int32_t pad_after = paddings.data[2 * i + 1];
+      const int32_t input_dim = input->dims->data[i];
+      if (pad_before < 0 || pad_after < 0) {
+        return absl::InvalidArgumentError(
+            "Padding values must be non-negative.");
+      }
+      if (input_dim <= 0) {
+        return absl::InvalidArgumentError("Input dimensions must be positive.");
+      }
+      if (mirror_pad_ && (pad_before >= input_dim || pad_after >= input_dim)) {
+        return absl::InvalidArgumentError(
+            "MirrorPad padding values must be strictly less than input "
+            "dimensions.");
+      }
     }
     // Dimension 0 is the batch, and a tensor of batch 1 has no batch axis on
     // the GPU, so the kernel cannot pad it.
-    TfLiteTensor* output = nullptr;
-    ABSL_RETURN_IF_ERROR(PreGetOutputTensor(context, tflite_node, 0, &output));
-    if (input->dims->data[0] == 1 && output->dims->size > 0 &&
-        output->dims->data[0] != 1) {
+    if (input->dims->data[0] == 1 &&
+        (paddings.data[0] > 0 || paddings.data[1] > 0)) {
       return absl::UnimplementedError(
           "Padding the batch of a tensor with batch 1 is not supported.");
     }
