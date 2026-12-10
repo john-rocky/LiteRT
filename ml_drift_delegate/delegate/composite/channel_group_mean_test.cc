@@ -350,12 +350,15 @@ TEST(FuseChannelGroupMeanTest, SkipsNodesWithoutAttributes) {
 
 TEST(FuseChannelGroupMeanTest, SkipsValuesThatAreNotPlainFloat) {
   // 0: y has another data type than x. 1: m has quantization parameters.
-  // 2: every value is int32.
-  for (int which = 0; which < 3; ++which) {
+  // 2: every value is int32. 3: x has quantization parameters. 4: the output
+  // has quantization parameters.
+  for (int which = 0; which < 5; ++which) {
     Pattern p;
     BuildPattern(p);
     if (which == 0) p.y->tensor.type = DataType::kFloat16;
     if (which == 1) p.m->quant_params = ::ml_drift::QuantizationParams();
+    if (which == 3) p.x->quant_params = ::ml_drift::QuantizationParams();
+    if (which == 4) p.out->quant_params = ::ml_drift::QuantizationParams();
     if (which == 2) {
       for (Value* v : {p.x, p.y, p.m, p.out}) v->tensor.type = DataType::kInt32;
     }
@@ -411,6 +414,135 @@ TEST(FuseChannelGroupMeanTest, SkipsChannelsNotAMultipleOfFour) {
   const size_t nodes_before = graph.nodes().size();
   ASSERT_TRUE(FuseChannelGroupMean(&graph).ok());
   EXPECT_EQ(graph.nodes().size(), nodes_before);
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsInputChannelsOtherThanGroupsTimesChannels) {
+  // x [1, 1, 64, 8196] -> y [1, 64, 4, 2048]: every other shape matches, but
+  // x has 4 channels more than the 4 groups of 2048.
+  GraphFloat32 graph;
+  Value* in = NewValue(graph, BHWC(1, 1, 64, 8196));
+  Value* x = NewValue(graph, BHWC(1, 1, 64, 8196));
+  Value* y = NewValue(graph, BHWC(1, 64, 4, 2048));
+  Value* m = NewValue(graph, BHWC(1, 64, 1, 2048));
+  Value* out = NewValue(graph, BHWC(1, 1, 64, 2048));
+  AddAbs(graph, in, x);
+  AddReshape(graph, x, y);
+  AddMean(graph, y, m, Axis::kWidth);
+  AddReshape(graph, m, out);
+  AddConsumerNode(graph, out);
+  const size_t nodes_before = graph.nodes().size();
+  ASSERT_TRUE(FuseChannelGroupMean(&graph).ok());
+  EXPECT_EQ(graph.nodes().size(), nodes_before);
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsShapesThatBreakOneCheck) {
+  // Each row breaks one shape check: x, y, MEAN's output m and the output.
+  const BHWC shapes[4][4] = {
+      // No rows in x's height.
+      {BHWC(1, 0, 4, 8), BHWC(1, 0, 2, 4), BHWC(1, 0, 1, 4), BHWC(1, 0, 4, 4)},
+      // One group.
+      {BHWC(1, 1, 64, 2048), BHWC(1, 64, 1, 2048), BHWC(1, 64, 1, 2048),
+       BHWC(1, 1, 64, 2048)},
+      // y has another number of rows than x.
+      {BHWC(1, 1, 64, 8192), BHWC(1, 32, 4, 2048), BHWC(1, 32, 1, 2048),
+       BHWC(1, 1, 64, 2048)},
+      // m does not have y's rows and channels.
+      {BHWC(1, 1, 64, 8192), BHWC(1, 64, 4, 2048), BHWC(1, 64, 2, 1024),
+       BHWC(1, 1, 64, 2048)},
+  };
+  for (const auto& s : shapes) {
+    GraphFloat32 graph;
+    Value* in = NewValue(graph, s[0]);
+    Value* x = NewValue(graph, s[0]);
+    Value* y = NewValue(graph, s[1]);
+    Value* m = NewValue(graph, s[2]);
+    Value* out = NewValue(graph, s[3]);
+    AddAbs(graph, in, x);
+    AddReshape(graph, x, y);
+    AddMean(graph, y, m, Axis::kWidth);
+    AddReshape(graph, m, out);
+    AddConsumerNode(graph, out);
+    const size_t nodes_before = graph.nodes().size();
+    ASSERT_TRUE(FuseChannelGroupMean(&graph).ok());
+    EXPECT_EQ(graph.nodes().size(), nodes_before);
+  }
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsNodesThatAreNotThePattern) {
+  // 0: the first reshape has another op type. 1: it has two inputs.
+  // 2: MEAN is a REDUCE_SUM with the same attributes. 3: MEAN has two inputs.
+  // 4: the first reshape has two outputs. 5: MEAN reduces the height.
+  for (int which = 0; which < 6; ++which) {
+    Pattern p;
+    BuildPattern(p);
+    Node* r1 = p.graph.FindProducer(p.y->id);
+    Node* mean = p.graph.FindProducer(p.m->id);
+    ASSERT_NE(r1, nullptr);
+    ASSERT_NE(mean, nullptr);
+    if (which == 0) r1->operation.type = ToString(OperationType::kAbs);
+    if (which == 1) {
+      Value* extra = NewValue(p.graph, BHWC(1, 1, 1, 4));
+      p.graph.AddConsumer(r1->id, extra->id);
+    }
+    if (which == 2) {
+      mean->operation.type = ToString(OperationType::kReduceSum);
+    }
+    if (which == 3) {
+      Value* extra = NewValue(p.graph, BHWC(1, 1, 1, 4));
+      p.graph.AddConsumer(mean->id, extra->id);
+    }
+    if (which == 4) {
+      Value* extra = NewValue(p.graph, BHWC(1, 1, 1, 4));
+      p.graph.SetProducer(r1->id, extra->id);
+    }
+    if (which == 5) {
+      ReduceAttributes attr;
+      attr.dims = {Axis::kHeight};
+      mean->operation.attributes = attr;
+    }
+    const size_t nodes_before = p.graph.nodes().size();
+    ASSERT_TRUE(FuseChannelGroupMean(&p.graph).ok());
+    EXPECT_EQ(p.graph.nodes().size(), nodes_before);
+  }
+}
+
+TEST(FuseChannelGroupMeanTest, KeepsAnOpAfterMeanThatIsNotAReshape) {
+  // MEAN's output feeds an ABS whose output already has the fused output's
+  // shape. MEAN's own output does not, so nothing is fused.
+  Pattern p;
+  BuildPattern(p);
+  Node* r2 = p.graph.FindProducer(p.out->id);
+  ASSERT_NE(r2, nullptr);
+  r2->operation.type = ToString(OperationType::kAbs);
+  const size_t nodes_before = p.graph.nodes().size();
+  ASSERT_TRUE(FuseChannelGroupMean(&p.graph).ok());
+  EXPECT_EQ(p.graph.nodes().size(), nodes_before);
+}
+
+TEST(FuseChannelGroupMeanTest, AcceptsNullGraph) {
+  EXPECT_TRUE(FuseChannelGroupMean(nullptr).ok());
+}
+
+TEST(FuseChannelGroupMeanTest, KeepsAnOpThatReadsMeanOutput) {
+  // A single row whose MEAN output feeds an ABS instead of a reshape: the
+  // fused node writes m, and the ABS stays.
+  GraphFloat32 graph;
+  Value* in = NewValue(graph, BHWC(1, 1, 1, 8192));
+  Value* x = NewValue(graph, BHWC(1, 1, 1, 8192));
+  Value* y = NewValue(graph, BHWC(1, 1, 4, 2048));
+  Value* m = NewValue(graph, BHWC(1, 1, 1, 2048));
+  AddAbs(graph, in, x);
+  AddReshape(graph, x, y);
+  AddMean(graph, y, m, Axis::kWidth);
+  Node* abs = AddConsumerNode(graph, m);
+  const size_t nodes_before = graph.nodes().size();
+  ASSERT_TRUE(FuseChannelGroupMean(&graph).ok());
+  // The reshape and MEAN become one node.
+  EXPECT_EQ(graph.nodes().size(), nodes_before - 1);
+  EXPECT_NE(graph.GetNode(abs->id), nullptr);
+  Node* producer = graph.FindProducer(m->id);
+  ASSERT_NE(producer, nullptr);
+  EXPECT_EQ(producer->operation.type, kChannelGroupMeanType);
 }
 
 ::ml_drift::TensorDescriptor MakeDesc(const BHWC& shape,
@@ -554,6 +686,46 @@ TEST(CreateChannelGroupMeanFromNodeTest, RejectsEachBadInputByItsOwnCheck) {
         CreateChannelGroupMeanFromNode(inputs, {&out}, node, &builder);
     EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument) << c.message;
     EXPECT_NE(std::string(status.message()).find(c.message),
+              std::string::npos)
+        << status.message();
+  }
+}
+
+TEST(CreateChannelGroupMeanFromNodeTest, RejectsOtherBadInputsByTheirOwnCheck) {
+  ::ml_drift::GpuInfo gpu_info;
+  gpu_info.gpu_api = ::ml_drift::GpuApi::kOpenCl;
+  // 0: two outputs. 1: no attributes. 2: no channels in either tensor.
+  // 3: the registered output is [1, 1, 4, 8] while the node's output is
+  // [1, 1, 4, 4], which matches the input.
+  const char* messages[4] = {"one input", "no valid attributes", "nonempty",
+                             "another shape"};
+  for (int which = 0; which < 4; ++which) {
+    const BHWC src_shape = which == 2 ? BHWC(1, 1, 4, 0) : BHWC(1, 1, 4, 8);
+    const BHWC out_shape = which == 2 ? BHWC(1, 1, 4, 0) : BHWC(1, 1, 4, 4);
+    const BHWC registered_shape = which == 3 ? BHWC(1, 1, 4, 8) : out_shape;
+    ::ml_drift::GpuModelBuilder builder(gpu_info, {});
+    auto src =
+        builder.AddTensor(MakeDesc(src_shape, ::ml_drift::Layout::kHWC));
+    auto dst = builder.AddTensor(
+        MakeDesc(registered_shape, ::ml_drift::Layout::kHWC));
+    Value in{static_cast<::ml_drift::ValueId>(src.id), {}, {}};
+    in.tensor.shape = src_shape;
+    Value out{static_cast<::ml_drift::ValueId>(dst.id), {}, {}};
+    out.tensor.shape = out_shape;
+    Node node{/*id=*/0, {}};
+    node.operation.type = kChannelGroupMeanType;
+    if (which != 1) {
+      ChannelGroupMeanAttributes attr;
+      attr.groups = 2;
+      node.operation.attributes = attr;
+    }
+    std::vector<Value*> outputs = {&out};
+    if (which == 0) outputs.push_back(&out);
+    const absl::Status status =
+        CreateChannelGroupMeanFromNode({&in}, outputs, node, &builder);
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument)
+        << messages[which];
+    EXPECT_NE(std::string(status.message()).find(messages[which]),
               std::string::npos)
         << status.message();
   }

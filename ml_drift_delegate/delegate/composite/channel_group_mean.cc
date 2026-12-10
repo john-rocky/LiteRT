@@ -150,8 +150,9 @@ absl::Status FuseChannelGroupMean(GraphFloat32* graph) {
   }
 
   for (::ml_drift::NodeId mean_id : mean_ids) {
+    // Each fusion deletes only its own MEAN and reshapes, so the other saved
+    // MEAN nodes are still in the graph.
     Node* mean = graph->GetNode(mean_id);
-    if (!IsMeanOverWidth(mean)) continue;
     const auto mean_inputs = graph->FindInputs(mean->id);
     const auto mean_outputs = graph->FindOutputs(mean->id);
     if (mean_inputs.size() != 1 || mean_outputs.size() != 1) continue;
@@ -178,7 +179,7 @@ absl::Status FuseChannelGroupMean(GraphFloat32* graph) {
     // An exported out can have a predefined descriptor of another data type
     // than MEAN's output, which the fused kernel would then write without
     // MEAN's rounding. The second reshape then stays.
-    if (r2 != nullptr && IsExported(*graph, out)) {
+    if (IsExported(*graph, out)) {
       r2 = nullptr;
       out = m;
     }
