@@ -16,6 +16,8 @@
 
 #include <any>
 #include <set>
+#include <string>
+#include <vector>
 
 #include "testing/base/public/gunit.h"
 #include "absl/status/status.h"  // from @com_google_absl
@@ -346,6 +348,71 @@ TEST(FuseChannelGroupMeanTest, SkipsNodesWithoutAttributes) {
   }
 }
 
+TEST(FuseChannelGroupMeanTest, SkipsValuesThatAreNotPlainFloat) {
+  // 0: y has another data type than x. 1: m has quantization parameters.
+  // 2: every value is int32.
+  for (int which = 0; which < 3; ++which) {
+    Pattern p;
+    BuildPattern(p);
+    if (which == 0) p.y->tensor.type = DataType::kFloat16;
+    if (which == 1) p.m->quant_params = ::ml_drift::QuantizationParams();
+    if (which == 2) {
+      for (Value* v : {p.x, p.y, p.m, p.out}) v->tensor.type = DataType::kInt32;
+    }
+    const size_t nodes_before = p.graph.nodes().size();
+    ASSERT_TRUE(FuseChannelGroupMean(&p.graph).ok());
+    EXPECT_EQ(p.graph.nodes().size(), nodes_before);
+  }
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsMeanWithTwoOutputs) {
+  Pattern p;
+  BuildPattern(p);
+  Node* mean = p.graph.FindProducer(p.m->id);
+  ASSERT_NE(mean, nullptr);
+  p.graph.SetProducer(mean->id, NewValue(p.graph, p.m->tensor.shape)->id);
+  const size_t nodes_before = p.graph.nodes().size();
+  ASSERT_TRUE(FuseChannelGroupMean(&p.graph).ok());
+  EXPECT_EQ(p.graph.nodes().size(), nodes_before);
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsBatchedValues) {
+  // 0: x has batch 2. 1: y has batch 2 (and the first reshape writes it).
+  for (int which = 0; which < 2; ++which) {
+    Pattern p;
+    BuildPattern(p);
+    if (which == 0) p.x->tensor.shape.b = 2;
+    if (which == 1) {
+      p.y->tensor.shape.b = 2;
+      Node* r1 = p.graph.FindProducer(p.y->id);
+      ASSERT_NE(r1, nullptr);
+      std::any_cast<ReshapeAttributes>(&r1->operation.attributes)->new_shape =
+          p.y->tensor.shape;
+    }
+    const size_t nodes_before = p.graph.nodes().size();
+    ASSERT_TRUE(FuseChannelGroupMean(&p.graph).ok());
+    EXPECT_EQ(p.graph.nodes().size(), nodes_before);
+  }
+}
+
+TEST(FuseChannelGroupMeanTest, SkipsChannelsNotAMultipleOfFour) {
+  // x [1, 1, 2, 24] -> y [1, 2, 4, 6]: four groups of 6 channels.
+  GraphFloat32 graph;
+  Value* in = NewValue(graph, BHWC(1, 1, 2, 24));
+  Value* x = NewValue(graph, BHWC(1, 1, 2, 24));
+  Value* y = NewValue(graph, BHWC(1, 2, 4, 6));
+  Value* m = NewValue(graph, BHWC(1, 2, 1, 6));
+  Value* out = NewValue(graph, BHWC(1, 1, 2, 6));
+  AddAbs(graph, in, x);
+  AddReshape(graph, x, y);
+  AddMean(graph, y, m, Axis::kWidth);
+  AddReshape(graph, m, out);
+  AddConsumerNode(graph, out);
+  const size_t nodes_before = graph.nodes().size();
+  ASSERT_TRUE(FuseChannelGroupMean(&graph).ok());
+  EXPECT_EQ(graph.nodes().size(), nodes_before);
+}
+
 ::ml_drift::TensorDescriptor MakeDesc(const BHWC& shape,
                                       ::ml_drift::Layout layout) {
   ::ml_drift::TensorDescriptor desc(DataType::kFloat32,
@@ -397,6 +464,10 @@ TEST(CreateChannelGroupMeanFromNodeTest, RejectsLinearLayoutAndEmptyOutput) {
        BHWC(1, 1, 4, 4), absl::StatusCode::kUnimplemented},
       {::ml_drift::Layout::kHWC, ::ml_drift::Layout::kLinear,
        BHWC(1, 1, 4, 4), absl::StatusCode::kUnimplemented},
+      {::ml_drift::Layout::kHWDC, ::ml_drift::Layout::kHWC,
+       BHWC(1, 1, 4, 4), absl::StatusCode::kUnimplemented},
+      {::ml_drift::Layout::kHWC, ::ml_drift::Layout::kHWDC,
+       BHWC(1, 1, 4, 4), absl::StatusCode::kUnimplemented},
       {::ml_drift::Layout::kHWC, ::ml_drift::Layout::kHWC, BHWC(1, 1, 4, 0),
        absl::StatusCode::kInvalidArgument},
       // The registered output is [1, 1, 4, 4]; the node's output differs.
@@ -414,6 +485,77 @@ TEST(CreateChannelGroupMeanFromNodeTest, RejectsLinearLayoutAndEmptyOutput) {
     EXPECT_EQ(
         CreateChannelGroupMeanFromNode({&in}, {&out}, node, &builder).code(),
         c.code);
+  }
+}
+
+TEST(CreateChannelGroupMeanFromNodeTest, AcceptsMatchingShapes) {
+  ::ml_drift::GpuInfo gpu_info;
+  gpu_info.gpu_api = ::ml_drift::GpuApi::kOpenCl;
+  ::ml_drift::GpuModelBuilder builder(gpu_info, {});
+  auto src = builder.AddTensor(
+      MakeDesc(BHWC(1, 1, 4, 8), ::ml_drift::Layout::kHWC));
+  auto dst = builder.AddTensor(
+      MakeDesc(BHWC(1, 1, 4, 4), ::ml_drift::Layout::kHWC));
+  Value in{static_cast<::ml_drift::ValueId>(src.id), {}, {}};
+  in.tensor.shape = BHWC(1, 1, 4, 8);
+  Value out{static_cast<::ml_drift::ValueId>(dst.id), {}, {}};
+  out.tensor.shape = BHWC(1, 1, 4, 4);
+  Node node{/*id=*/0, {}};
+  node.operation.type = kChannelGroupMeanType;
+  ChannelGroupMeanAttributes attr;
+  attr.groups = 2;
+  node.operation.attributes = attr;
+  EXPECT_TRUE(
+      CreateChannelGroupMeanFromNode({&in}, {&out}, node, &builder).ok());
+}
+
+TEST(CreateChannelGroupMeanFromNodeTest, RejectsEachBadInputByItsOwnCheck) {
+  ::ml_drift::GpuInfo gpu_info;
+  gpu_info.gpu_api = ::ml_drift::GpuApi::kOpenCl;
+  struct Case {
+    BHWC src_shape;
+    BHWC out_shape;
+    int groups;
+    bool two_inputs;
+    const char* message;
+  };
+  // Each case breaks one condition, so the message names the check that
+  // rejected it.
+  const Case cases[] = {
+      {BHWC(1, 1, 4, 8), BHWC(1, 1, 4, 4), 2, true, "one input"},
+      {BHWC(1, 1, 4, 8), BHWC(1, 1, 4, 4), 0, false, "no valid attributes"},
+      {BHWC(1, 0, 4, 8), BHWC(1, 0, 4, 4), 2, false, "nonempty"},
+      {BHWC(1, 1, 0, 8), BHWC(1, 1, 0, 4), 2, false, "nonempty"},
+      {BHWC(2, 1, 4, 8), BHWC(1, 1, 4, 4), 2, false, "do not match"},
+      {BHWC(1, 1, 4, 8), BHWC(2, 1, 4, 4), 2, false, "do not match"},
+      {BHWC(1, 2, 4, 8), BHWC(1, 1, 4, 4), 2, false, "do not match"},
+      {BHWC(1, 1, 2, 8), BHWC(1, 1, 4, 4), 2, false, "do not match"},
+      {BHWC(1, 1, 4, 4), BHWC(1, 1, 4, 2), 2, false, "do not match"},
+      {BHWC(1, 1, 4, 12), BHWC(1, 1, 4, 4), 2, false, "do not match"},
+  };
+  for (const Case& c : cases) {
+    ::ml_drift::GpuModelBuilder builder(gpu_info, {});
+    auto src =
+        builder.AddTensor(MakeDesc(c.src_shape, ::ml_drift::Layout::kHWC));
+    auto dst =
+        builder.AddTensor(MakeDesc(c.out_shape, ::ml_drift::Layout::kHWC));
+    Value in{static_cast<::ml_drift::ValueId>(src.id), {}, {}};
+    in.tensor.shape = c.src_shape;
+    Value out{static_cast<::ml_drift::ValueId>(dst.id), {}, {}};
+    out.tensor.shape = c.out_shape;
+    Node node{/*id=*/0, {}};
+    node.operation.type = kChannelGroupMeanType;
+    ChannelGroupMeanAttributes attr;
+    attr.groups = c.groups;
+    node.operation.attributes = attr;
+    std::vector<Value*> inputs = {&in};
+    if (c.two_inputs) inputs.push_back(&in);
+    const absl::Status status =
+        CreateChannelGroupMeanFromNode(inputs, {&out}, node, &builder);
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument) << c.message;
+    EXPECT_NE(std::string(status.message()).find(c.message),
+              std::string::npos)
+        << status.message();
   }
 }
 

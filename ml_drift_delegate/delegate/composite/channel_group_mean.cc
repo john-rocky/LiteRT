@@ -191,7 +191,8 @@ absl::Status FuseChannelGroupMean(GraphFloat32* graph) {
     const int channels = ys.c;
     // In BHWC order, y[0, h * W + w, g, c] is x[0, h, w, g * C + c] and
     // out[0, h, w, c] is m[0, h * W + w, 0, c].
-    if (xs.b != 1 || ys.b != 1 || ms.b != 1 || os.b != 1) continue;
+    // The checks of ms and os below also hold their batch to 1.
+    if (xs.b != 1 || ys.b != 1) continue;
     if (xs.h <= 0 || xs.w <= 0 || channels <= 0) continue;
     if (groups < 2 || groups > kMaxGroups || channels % 4 != 0 ||
         xs.c != int64_t{groups} * channels) {
