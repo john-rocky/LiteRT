@@ -132,6 +132,20 @@ TEST(RouterTopK, RejectsGraphAttributeAndConsumerNearMisses) {
                  ::ml_drift::SoftmaxAttributes{::ml_drift::Axis::kHeight};
            },
            [](RouterGraph& r) {
+             ::ml_drift::ElementwiseAttributes attr;
+             attr.runtime_tensor_is_second = true;
+             r.div->operation.attributes = attr;
+           },
+           [](RouterGraph& r) {
+             ::ml_drift::ElementwiseAttributes attr;
+             attr.param = ::ml_drift::ScalarValue(2.0f);
+             r.div->operation.attributes = attr;
+           },
+           [](RouterGraph& r) {
+             r.div->operation.attributes =
+                 ::ml_drift::ReduceAttributes{{::ml_drift::Axis::kChannels}};
+           },
+           [](RouterGraph& r) {
              r.ids->tensor.type = RouterGraph::Type::kFloat32;
            },
            [](RouterGraph& r) { r.total->tensor.is_variable_input = true; },
@@ -151,6 +165,17 @@ TEST(RouterTopK, RejectsGraphAttributeAndConsumerNearMisses) {
     change(r);
     ExpectOriginalRouter(r);
   }
+}
+
+TEST(RouterTopK, MatchesDivWithPlainElementwiseAttributes) {
+  RouterGraph r;
+  r.AddNormalization();
+  r.AddExperts();
+  r.div->operation.attributes = ::ml_drift::ElementwiseAttributes{};
+  ASSERT_TRUE(FuseRouterTopK(&r.graph).ok());
+  EXPECT_EQ(r.sm->operation.type, kRouterTopKType);
+  EXPECT_EQ(r.graph.FindOutputs(r.sm->id),
+            (std::vector<RouterGraph::Value*>{r.weights, r.ids}));
 }
 
 absl::Status ParseOp(RouterGraph& r, StubTfLiteContext& context,

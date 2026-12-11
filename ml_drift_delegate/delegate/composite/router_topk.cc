@@ -20,6 +20,7 @@
 #include <memory>
 #include <set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/status/status.h"  // from @com_google_absl
@@ -86,6 +87,16 @@ absl::Status FuseRouterForExperts(GraphFloat32* graph, Node* moe) {
   Node* div = Producer(*graph, weights, OperationType::kDiv, 2, 1);
   Node* top = Producer(*graph, ids, OperationType::kTopK, 1, 2);
   if (!div || !top) return absl::OkStatus();
+  // The fused kernel computes selected / total. Refuse a division whose
+  // attributes swap its operands or add a constant operand.
+  if (div->operation.attributes.has_value()) {
+    const auto* attr = std::any_cast<::ml_drift::ElementwiseAttributes>(
+        &div->operation.attributes);
+    if (!attr || !std::holds_alternative<std::monostate>(attr->param) ||
+        attr->runtime_tensor_is_second) {
+      return absl::OkStatus();
+    }
+  }
   const auto* k =
       std::any_cast<::ml_drift::TopKAttributes>(&top->operation.attributes);
   const auto top_outputs = graph->FindOutputs(top->id);
