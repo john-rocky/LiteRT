@@ -103,7 +103,8 @@ class CacheTestBackend final : public GpuBackend {
         }));
     const bool folded =
         std::any_of(model.nodes.begin(), model.nodes.end(), [](const auto& n) {
-          return n.name == "moe_decode_gate_up" && n.outputs.size() == 3;
+          return n.name == "moe_decode_gate_up" &&
+                 (n.outputs.size() == 3 || n.outputs.size() == 5);
         });
     EXPECT_EQ(folded, expect_fold);
     EXPECT_EQ(may_share, !expect_decode);

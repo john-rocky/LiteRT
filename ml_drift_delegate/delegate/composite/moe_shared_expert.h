@@ -39,6 +39,8 @@ struct SharedProjection {
 
 struct SharedExpert {
   SharedProjection gate_up, down;
+  // Present only for the private, capped 256-to-8 channel router.
+  std::optional<::ml_drift::GpuModelBuilder::TensorHandle> router_logits;
   ::ml_drift::GpuModelBuilder::TensorHandle row;
   enum class AddInput { kNeither, kWeighted, kRouted };
   AddInput linked_add_input;

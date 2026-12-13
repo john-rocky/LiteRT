@@ -555,7 +555,8 @@ using SharedEdges = std::array<std::vector<uint8_t>, 6>;
 void PrepareSharedInputs(SharedGraph& r, GpuModel& model, uint32_t seed,
                          int routes, int experts, bool isolate_shared,
                          const std::set<::ml_drift::ValueId>& mutable_ids,
-                         std::vector<TensorFloat32>& inputs) {
+                         std::vector<TensorFloat32>& inputs,
+                         const std::vector<float>* router_logits = nullptr) {
   model.input_ids_and_refs.clear();
   for (auto* v : r.graph.inputs()) {
     v = r.StoredInput(v);
@@ -595,6 +596,10 @@ void PrepareSharedInputs(SharedGraph& r, GpuModel& model, uint32_t seed,
       }
       if (isolate_shared && v == r.graph.FindInputs(r.moe->id).back())
         std::fill(t.data.begin(), t.data.end(), 0.f);
+      if (v == r.logits && router_logits) {
+        ASSERT_EQ(router_logits->size(), t.data.size());
+        t.data = *router_logits;
+      }
       if (v == r.hidden || v == r.logits || mutable_ids.count(v->id)) {
         model.input_ids_and_refs.emplace_back(v->id, inputs.size());
         inputs.push_back(std::move(t));
@@ -612,10 +617,12 @@ void ExecuteShared(SharedGraph& r, GpuModel& model, uint32_t seed, int routes,
                    ::ml_drift::TestExecutionEnvironment* env,
                    SharedEdges* result,
                    std::vector<uint8_t>* dot_bytes = nullptr,
-                   const SharedGraph::Value* tail = nullptr) {
+                   const SharedGraph::Value* tail = nullptr,
+                   const std::vector<float>* router_logits = nullptr) {
   std::vector<TensorFloat32> inputs;
   ASSERT_NO_FATAL_FAILURE(PrepareSharedInputs(r, model, seed, routes, experts,
-                                              isolate_shared, {}, inputs));
+                                              isolate_shared, {}, inputs,
+                                              router_logits));
   if (tail) {
     model.output_ids_and_refs = {{tail->id, 0}};
     TensorFloat32 output;
@@ -807,7 +814,7 @@ TEST(MoeDecodeBitwiseTest, WholeLayerMatchesStock) {
                      << f.h << "/" << f.k << " raw " << f.raw << " per row "
                      << f.per_row << " " << ToString(precision) << " mode "
                      << mode);
-        SharedGraph r(f, experts, routes, full_size);
+        SharedGraph r(f, experts, routes, full_size, false, full_size);
         r.options.enable_moe_decode_fusion = mode != -1;
         GpuModel model;
         ASSERT_NO_FATAL_FAILURE(
@@ -816,8 +823,10 @@ TEST(MoeDecodeBitwiseTest, WholeLayerMatchesStock) {
             model.nodes.begin(), model.nodes.end(),
             [](const auto& n) { return n.name == "moe_decode_gate_up"; });
         EXPECT_EQ(gate != model.nodes.end(), mode >= 0);
-        if (gate != model.nodes.end())
-          EXPECT_EQ(gate->outputs.size(), mode == 1 ? 3u : 1u);
+        if (gate != model.nodes.end()) {
+          const bool router = full_size && precision != CalculationsPrecision::kF32;
+          EXPECT_EQ(gate->outputs.size(), mode == 1 ? (router ? 5u : 3u) : 1u);
+        }
 #ifdef MOE_EXECUTE_METAL
         SharedEdges actual;
         ASSERT_NO_FATAL_FAILURE(ExecuteShared(r, model, 8727, routes, experts,
@@ -830,6 +839,303 @@ TEST(MoeDecodeBitwiseTest, WholeLayerMatchesStock) {
       }
     }
   }
+}
+
+// Keep identical graph IDs, weights and FP16 logits in both runs. The
+// control's upper bound rounds to the same half but misses the router match.
+TEST(MoeDecodeBitwiseTest, CappedRouterPreservesIdsScoresAndExpertBytes) {
+#ifdef MOE_EXECUTE_METAL
+  ::ml_drift::metal::MetalExecutionEnvironment env;
+  const auto& gpu = env.GetGpuInfo();
+#else
+  const auto gpu = ModeledM4();
+#endif
+  for (bool router_first : {false, true}) {
+    for (int pattern = 0; pattern < 4; ++pattern) {
+      SCOPED_TRACE(::testing::Message() << router_first << "/" << pattern);
+      std::vector<float> logits(256, 0.f);
+      if (pattern == 1) {
+        // Distinct FP16 logits can still produce identical FP16 probabilities.
+        logits[255] = 0x1p-20f;
+      } else if (pattern == 2) {
+        std::fill(logits.begin(), logits.end(), -65504.f);
+        logits[255] = 65504.f;
+      } else if (pattern == 3) {
+        std::mt19937 rng(8727);
+        for (auto& v : logits)
+          v = (static_cast<int>(rng() % 4096) - 2048) * 0x1p-9f;
+      }
+#ifdef MOE_EXECUTE_METAL
+      SharedEdges expected;
+      std::vector<uint8_t> expected_ids, expected_scores;
+#endif
+      for (bool fused : {false, true}) {
+        SharedGraph r({256, 96, 32, true, true}, 256, 8, true, router_first,
+                      true);
+        if (!fused) {
+          auto* lower = r.graph.FindConsumers(r.logits->id).front();
+          auto* upper =
+              r.graph.FindConsumers(r.graph.FindOutputs(lower->id)[0]->id)
+                  .front();
+          upper->operation.attributes =
+              ::ml_drift::ElementwiseAttributes{65503.f};
+        }
+        GpuModel model;
+        ASSERT_NO_FATAL_FAILURE(
+            r.LowerShared(gpu, CalculationsPrecision::kF16, false, &model));
+        ASSERT_GE(model.nodes.size(), 2u);
+        const auto& gate = model.nodes[model.nodes.size() - 2];
+        const auto& down = model.nodes.back();
+        ASSERT_EQ(gate.name, "moe_decode_gate_up");
+        ASSERT_EQ(down.name, "moe_decode_down_combine");
+        ASSERT_EQ(gate.outputs.size(), fused ? 5u : 3u);
+        if (fused) {
+          // The fixture supplies logits, so only the linked clamps precede the
+          // pair.
+          ASSERT_EQ(model.nodes.size(), 3u);
+          EXPECT_EQ(gate.inputs[1], model.nodes.front().outputs.front());
+          EXPECT_EQ(gate.outputs[3], down.inputs[1]);
+          EXPECT_EQ(gate.outputs[4], down.inputs[4]);
+        }
+#ifdef MOE_EXECUTE_METAL
+        SharedEdges actual;
+        ASSERT_NO_FATAL_FAILURE(ExecuteShared(r, model, 8727, 8, 256, false,
+                                              &env, &actual, nullptr, nullptr,
+                                              &logits));
+        const auto ids = model.tensors.at(down.inputs[1]).GetData();
+        const auto scores = model.tensors.at(down.inputs[4]).GetData();
+        ASSERT_EQ(ids.size(), 8u * sizeof(int32_t));
+        ASSERT_EQ(scores.size(), 8u * sizeof(uint16_t));
+        if (pattern == 0 || pattern == 1) {
+          for (int i = 0; i < 8; ++i) {
+            int32_t id;
+            std::memcpy(&id, ids.data() + i * sizeof(id), sizeof(id));
+            EXPECT_EQ(id, i);
+          }
+        }
+        if (!fused) {
+          expected = std::move(actual);
+          expected_ids.assign(ids.begin(), ids.end());
+          expected_scores.assign(scores.begin(), scores.end());
+        } else {
+          CompareStoredEdges(actual, expected, 8727);
+          EXPECT_TRUE(std::equal(ids.begin(), ids.end(), expected_ids.begin()));
+          EXPECT_TRUE(std::equal(scores.begin(), scores.end(),
+                                 expected_scores.begin()));
+        }
+#endif
+      }
+    }
+  }
+}
+
+// The fold must pick the experts the stock router picks on the device, where
+// Metal compiles with fast math. Both programs run over seeded rows: random
+// logits with four boundary rows, and rows whose eighth and ninth largest
+// logits are 2^-12 apart, so FP16 rounding can tie the last pick. Each program
+// is compiled once and every row rewrites only the logits; the ID and FP16
+// weight bytes of every row must match.
+TEST(MoeDecodeBitwiseTest, CappedRouterMatchesStockNearTheCutoff) {
+#ifdef MOE_EXECUTE_METAL
+  ::ml_drift::metal::MetalDevice device;
+  const auto& gpu = device.GetInfo();
+  constexpr int kRandomRows = 2048;
+  constexpr int kCutoffRows = 4096;
+  // Rows below 1004 are seeded with 0x4d4f4500 + row, later rows by profile.
+  const auto row_logits = [](int row, bool cutoff) {
+    const auto mix = [](uint32_t n) {
+      n ^= n >> 16;
+      n *= 0x7feb352du;
+      n ^= n >> 15;
+      n *= 0x846ca68bu;
+      return n ^ (n >> 16);
+    };
+    const uint32_t seeds[] = {8017u, 8727u, 12317u};
+    const int profile = row - 1004;
+    std::mt19937 rng(row < 1004
+                         ? 0x4d4f4500u + row
+                         : mix(seeds[profile % 3] +
+                               65537u * static_cast<uint32_t>(profile / 3)));
+    std::vector<float> logits(256);
+    for (int i = 0; i < 256; ++i) {
+      const uint32_t draw = rng();
+      float x = (static_cast<int>(draw % 8193) - 4096) * 0x1p-9f;
+      if (cutoff) {
+        x = -(100 + static_cast<int>(draw % 8000)) * 0x1p-10f;
+        if (i < 7) x = 0.5f + static_cast<float>(i) * 0.25f;
+        if (i == 7) x = 0.f;
+        if (i == 8) x = 0x1p-12f;
+      } else if (row == 0) {
+        x = 0.f;
+      } else if (row == 1) {
+        x = i == 255 ? 0x1p-20f : 0.f;
+      } else if (row == 2) {
+        x = i == 255 ? 65504.f : -65504.f;
+      } else if (row == 3) {
+        x = (i % 2) ? 65504.f : -65504.f;
+      }
+      logits[i] = x;
+    }
+    return logits;
+  };
+  id<MTLCommandQueue> queue = [device.device() newCommandQueue];
+  std::array<std::vector<std::vector<uint8_t>>, 2> picks;
+  int tied = 0;
+#else
+  const auto gpu = ModeledM4();
+#endif
+  for (bool fused : {false, true}) {
+    SCOPED_TRACE(fused ? "fused" : "stock");
+    SharedGraph r({256, 96, 32, true, true}, 256, 8, true, false, true);
+    if (!fused) {
+      auto* lower = r.graph.FindConsumers(r.logits->id).front();
+      auto* upper =
+          r.graph.FindConsumers(r.graph.FindOutputs(lower->id)[0]->id).front();
+      upper->operation.attributes = ::ml_drift::ElementwiseAttributes{65503.f};
+    }
+    GpuModel model;
+    ASSERT_NO_FATAL_FAILURE(
+        r.LowerShared(gpu, CalculationsPrecision::kF16, false, &model));
+    ASSERT_GE(model.nodes.size(), 2u);
+    const auto& gate = model.nodes[model.nodes.size() - 2];
+    const auto& down = model.nodes.back();
+    ASSERT_EQ(gate.name, "moe_decode_gate_up");
+    ASSERT_EQ(down.name, "moe_decode_down_combine");
+    ASSERT_EQ(gate.outputs.size(), fused ? 5u : 3u);
+    const ::ml_drift::ValueId ids = down.inputs[1];
+    const ::ml_drift::ValueId weights = down.inputs[4];
+    if (fused) {
+      ASSERT_EQ(gate.outputs[3], ids);
+      ASSERT_EQ(gate.outputs[4], weights);
+    }
+#ifdef MOE_EXECUTE_METAL
+    std::vector<TensorFloat32> inputs;
+    ASSERT_NO_FATAL_FAILURE(
+        PrepareSharedInputs(r, model, 8727, 8, 256, false, {}, inputs));
+    const auto feeds = model.input_ids_and_refs;
+    // Outputs keep both routing tensors readable after each run.
+    for (const auto value : {ids, weights}) {
+      model.output_ids_and_refs.emplace_back(
+          value,
+          static_cast<::ml_drift::ValueId>(model.output_ids_and_refs.size()));
+    }
+    ::ml_drift::CreateGpuModelInfo info;
+    info.storage_type = ::ml_drift::TensorStorageType::kBuffer;
+    info.precision = CalculationsPrecision::kF16;
+    ::ml_drift::metal::InferenceContext context;
+    ABSL_ASSERT_OK(context.InitFromGpuModel(info, &model, &device));
+    std::optional<TensorFloat32> logits;
+    for (const auto& [value, ref] : feeds) {
+      if (value == r.logits->id) {
+        logits = inputs[ref];
+      } else {
+        ABSL_ASSERT_OK(context.SetInputTensor(value, inputs[ref]));
+      }
+    }
+    ASSERT_TRUE(logits.has_value());
+    ASSERT_EQ(logits->data.size(), 256u);
+    auto& rows = picks[fused ? 1 : 0];
+    for (int n = 0; n < kRandomRows + kCutoffRows; ++n) {
+      // The near-cutoff rows start at row 4, after the boundary rows.
+      const bool cutoff = n >= kRandomRows;
+      const int row = cutoff ? n - kRandomRows + 4 : n;
+      @autoreleasepool {
+        logits->data = row_logits(row, cutoff);
+        ABSL_ASSERT_OK(context.SetInputTensor(r.logits->id, *logits));
+        id<MTLCommandBuffer> commands = [queue commandBuffer];
+        context.EncodeWithCommandBuffer(commands);
+        [commands commit];
+        [commands waitUntilCompleted];
+        ASSERT_TRUE(commands.status == MTLCommandBufferStatusCompleted) << row;
+      }
+      std::vector<uint8_t> bytes;
+      for (const auto value : {ids, weights}) {
+        auto* tensor = context.GetTensor(value);
+        ASSERT_NE(tensor, nullptr);
+        ::ml_drift::TensorDescriptor stored;
+        ABSL_ASSERT_OK(tensor->ToDescriptor(&stored, device.device()));
+        const auto& data = stored.GetData();
+        bytes.insert(bytes.end(), data.begin(), data.end());
+      }
+      ASSERT_EQ(bytes.size(), 8 * sizeof(int32_t) + 8 * sizeof(uint16_t));
+      if (cutoff) {
+        // IDs 0 to 6 hold the seven largest logits; only the eighth is open.
+        std::array<int32_t, 8> picked;
+        std::memcpy(picked.data(), bytes.data(), sizeof(picked));
+        std::sort(picked.begin(), picked.begin() + 7);
+        for (int i = 0; i < 7; ++i) ASSERT_EQ(picked[i], i) << row;
+        ASSERT_TRUE(picked[7] == 7 || picked[7] == 8) << row;
+        if (!fused && picked[7] == 7) ++tied;
+      }
+      rows.push_back(std::move(bytes));
+    }
+#endif
+  }
+#ifdef MOE_EXECUTE_METAL
+  // A tie keeps the lower ID, so stock rows that end with ID 7 were tied.
+  EXPECT_GT(tied, 0);
+  ASSERT_EQ(picks[0].size(), picks[1].size());
+  int differing = 0;
+  for (size_t n = 0; n < picks[0].size(); ++n) {
+    if (picks[0][n] != picks[1][n] && differing++ == 0) {
+      ADD_FAILURE() << "first differing row index " << n;
+    }
+  }
+  EXPECT_EQ(differing, 0);
+#endif
+}
+
+TEST(MoeDecodeTest, RouterIntermediateWithAnotherReaderKeepsItsProducer) {
+  for (bool graph_output : {false, true}) {
+    SharedGraph r({256, 96, 32, true, true}, 256, 8, true, true, true);
+    const auto id = r.graph.FindInputs(r.moe->id)[2]->id;
+    auto* top = r.graph.FindProducer(id);
+    auto* values = r.graph.FindOutputs(top->id)[0];
+    if (graph_output) {
+      r.graph.AddKnownGraphOutput(values);
+    } else {
+      r.Add(ToString(SharedGraph::Op::kAbs), {values}, {r.NewValue(8)});
+    }
+    GpuModel model;
+    ASSERT_NO_FATAL_FAILURE(
+        r.LowerShared(ModeledM4(), CalculationsPrecision::kF16, false, &model));
+    const auto gate = std::find_if(
+        model.nodes.begin(), model.nodes.end(),
+        [](const auto& n) { return n.name == "moe_decode_gate_up"; });
+    ASSERT_NE(gate, model.nodes.end());
+    EXPECT_EQ(gate->inputs[1], id);
+    EXPECT_EQ(gate->outputs.size(), 3u);
+  }
+}
+
+// A write between the original softmax and the shared-expert window may
+// alias a bound input. The router must stay before that write.
+TEST(MoeDecodeTest, RouterCannotCrossAnOutsideWrite) {
+  SharedGraph r({256, 96, 32, true, true}, 256, 8, true, true, true);
+  const auto args = r.graph.FindInputs(r.moe->id);
+  auto* div = r.graph.FindProducer(args[1]->id);
+  SharedGraph::Node* writer;
+  ABSL_ASSERT_OK(r.graph.InsertNodeAfter(div->id, &writer));
+  writer->operation.type = ToString(SharedGraph::Op::kCopy);
+  r.graph.AddConsumer(writer->id, r.NewValue(256)->id);
+  auto* exposed = r.NewValue(256);
+  r.graph.SetProducer(writer->id, exposed->id);
+  GpuModel model;
+  ASSERT_NO_FATAL_FAILURE(
+      r.LowerShared(ModeledM4(), CalculationsPrecision::kF16, false, &model));
+  const auto gate = std::find_if(
+      model.nodes.begin(), model.nodes.end(),
+      [](const auto& n) { return n.name == "moe_decode_gate_up"; });
+  ASSERT_NE(gate, model.nodes.end());
+  ASSERT_EQ(gate->outputs.size(), 3u);
+  EXPECT_EQ(gate->inputs[1], args[2]->id);
+  const auto write = std::find_if(
+      model.nodes.begin(), gate,
+      [&](const auto& n) { return n.outputs.front() == exposed->id; });
+  ASSERT_NE(write, gate);
+  EXPECT_TRUE(std::any_of(model.nodes.begin(), write, [&](const auto& n) {
+    return n.outputs.front() == args[1]->id;
+  }));
 }
 
 // The ordinary reference links reduce -> sigmoid. Pin its dot in this
@@ -2277,8 +2583,10 @@ TEST(MoeDecodeTest, Qwen4_35B_A3B_SharedLayerSelection) {
         bool pair = gate != model.nodes.end();
         ASSERT_EQ(pair, down != model.nodes.end());
         if (pair) EXPECT_EQ(gate->outputs.front(), down->inputs.front());
-        const bool fold = pair && gate->outputs.size() == 3;
+        const bool fold = pair && gate->outputs.size() == 5;
         if (fold) {
+          EXPECT_EQ(gate->outputs[3], down->inputs[1]);
+          EXPECT_EQ(gate->outputs[4], down->inputs[4]);
           ASSERT_GE(down->inputs.size(), 10u);
           EXPECT_EQ(down->inputs[8], gate->outputs[1]);
           EXPECT_EQ(down->inputs[9], gate->outputs[2]);

@@ -37,6 +37,7 @@ struct MetalMoeSelection {
   FcFactory create_fc = ::ml_drift::CreateFullyConnectedWeightsBatchIds;
   int routed = 0;
   int folded = 0;
+  int router_folded = 0;
 };
 
 bool MightSelectMoeDecode(const ::ml_drift::GraphFloat32& graph,

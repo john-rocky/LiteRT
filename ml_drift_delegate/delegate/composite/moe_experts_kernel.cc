@@ -905,6 +905,97 @@ uint64_t RoutedBytes(const DecodeProjection& w, int routes) {
          w.shape.h * routes;
 }
 
+// Only reached by a routed plane. Each workgroup determines its own expert.
+// One group also stores two complete vec4s of IDs and scores for DecodeDown.
+std::string DecodeRouterCode(::ml_drift::int3 group) {
+  const int threads = group.x * group.y;
+  const int lanes = std::min(32, threads);
+  const int keys = 4 * ::ml_drift::DivideRoundUp(64, lanes);
+  return absl::StrReplaceAll(R"(
+  int thread_id = ucl::GetLocalId<1>() * GROUP_X + ucl::GetLocalId<0>();
+  __local float2 partial[64];
+  __local int selected_expert;
+
+  // The 64 logical float4 reducers and both eight-way merges of Softmax1x1.
+  float initial_max = args.logits.Read<float>(0, 0, 0, 0).x;
+  for (int s = thread_id; s < 64; s += THREADS) {
+    float4 v = args.logits.Read<float>(0, 0, s, 0);
+    float m = max(max(max(max(v.x, v.y), v.z), v.w), initial_max);
+    partial[s] = float2(dot(float4(1.f), exp(v - m)), m);
+  }
+  for (int stride = 1; stride <= 8; stride *= 8) {
+    ucl::SyncThreads<WorkGroup, Local>();
+    for (int base = thread_id * 8 * stride; base < 64;
+         base += THREADS * 8 * stride) {
+      float2 value = partial[base];
+      for (int j = 1; j < 8; ++j) {
+        float2 other = partial[base + stride * j];
+        float m = max(value.y, other.y);
+        other.x *= exp(other.y - m);
+        value.x *= exp(value.y - m);
+        value.x += other.x;
+        value.y = m;
+      }
+      partial[base] = value;
+    }
+  }
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (ucl::GetSubGroupId() == 0) {
+    int router_lane = ucl::GetSubGroupLocalId();
+    float inv = 1.f / partial[0].x;
+    uint keys[KEYS];
+    for (int i = 0; i < KEYS; ++i) keys[i] = 0u;
+    for (int s = router_lane; s < 64; s += LANES) {
+      float4 v = args.logits.Read<float>(0, 0, s, 0);
+      half4 p = half4(exp(v - partial[0].y) * inv);
+      for (int c = 0; c < 4; ++c) {
+        int expert = s * 4 + c;
+        // Positive FP16 bits sort numerically. Prefer the lower ID on a tie.
+        keys[(s / LANES) * 4 + c] =
+            ((uint(as_type<ushort>(p[c])) + 1u) << 8) | uint(255 - expert);
+      }
+    }
+    bool writer = dst_h == 0 && ucl::GetGroupId<0>() == 0;
+    int4 ids[2];
+    half4 scores[2];
+    for (int j = 0; j <= (writer ? 7 : dst_h); ++j) {
+      uint local_max = 0;
+      for (int i = 0; i < KEYS; ++i) local_max = max(local_max, keys[i]);
+      uint winner = simd_max(local_max);
+      if (router_lane == 0) {
+        int expert = 255 - int(winner & 255u);
+        if (j == dst_h) selected_expert = expert;
+        if (writer) {
+          ids[j / 4][j % 4] = expert;
+          scores[j / 4][j % 4] = as_type<half>(ushort((winner >> 8) - 1u));
+        }
+      }
+      for (int i = 0; i < KEYS; ++i) {
+        if (keys[i] == winner) keys[i] = 0;
+      }
+    }
+    if (writer && router_lane == 0) {
+      // ReduceSum over two channel slices and the stored FP16 denominator.
+      float4 sum = float4(scores[0]) + float4(scores[1]);
+      sum.x += sum.y;
+      sum.x += sum.z;
+      sum.x += sum.w;
+      volatile half denominator = half(sum.x);
+      for (int s = 0; s < 2; ++s) {
+        args.route_ids.Write(ids[s], 0, 0, s, 0);
+        args.route_scores.Write(scores[s] / half4(denominator), 0, 0, s, 0);
+      }
+    }
+  }
+  ucl::SyncThreads<WorkGroup, Local>();
+  w_batch_id = selected_expert;
+)",
+                             {{"THREADS", std::to_string(threads)},
+                              {"GROUP_X", std::to_string(group.x)},
+                              {"LANES", std::to_string(lanes)},
+                              {"KEYS", std::to_string(keys)}});
+}
+
 std::unique_ptr<DecodeWorkGroupOp> DecodeGateUp(
     const TensorHandle& src, const TensorHandle& ids,
     const DecodeProjection& gate, const DecodeProjection& up,
@@ -914,7 +1005,9 @@ std::unique_ptr<DecodeWorkGroupOp> DecodeGateUp(
     const SharedExpert* shared) {
   auto op = std::make_unique<DecodeWorkGroupOp>(kDecodeGateUp);
   op->AddSrcTensor("src", src.tensor_desc);
-  op->AddSrcTensor("ids", ids.tensor_desc);
+  const bool router = shared && shared->router_logits.has_value();
+  const auto& route_input = router ? *shared->router_logits : ids;
+  op->AddSrcTensor(router ? "logits" : "ids", route_input.tensor_desc);
   BindProjection(op.get(), "gate_w", gate);
   BindProjection(op.get(), "up_w", up);
   op->AddDstTensor("dst", hidden.tensor_desc);
@@ -922,7 +1015,7 @@ std::unique_ptr<DecodeWorkGroupOp> DecodeGateUp(
   op->SetGridSize(::ml_drift::int3(gate.shape.o / 4, group.y, routes));
   op->read_size_ = RoutedBytes(gate, routes) + RoutedBytes(up, routes) +
                    2 * src.tensor_desc.GetMemorySizeInBytes() +
-                   ids.tensor_desc.GetMemorySizeInBytes();
+                   route_input.tensor_desc.GetMemorySizeInBytes();
   op->flops_ = uint64_t{4} * routes * gate.shape.i * gate.shape.o;
   op->args_.AddInt("src_groups", gate.shape.i / block);
   op->args_.AddInt("src_group_size", block / 4);
@@ -935,7 +1028,11 @@ std::unique_ptr<DecodeWorkGroupOp> DecodeGateUp(
   int dst_s = ucl::GetGlobalId<0>();
   int dst_h = ucl::GetGroupId<2>();
   int w_batch_id;
-  args.ids.ReadPerChannel<int>(w_batch_id, 0, 0, dst_h, 0);
+)";
+  op->code_ +=
+      router ? DecodeRouterCode(group)
+             : "  args.ids.ReadPerChannel<int>(w_batch_id, 0, 0, dst_h, 0);";
+  op->code_ += R"(
   int2 tid;
   tid.x = ucl::GetLocalId<0>();
   tid.y = ucl::GetLocalId<1>();
@@ -1270,6 +1367,16 @@ absl::Status BuildMoeExpertsGpuGraph(
       if (probe_decode) return absl::OkStatus();
 
       // Commit resources only after both dispatches fit.
+      if (shared && shared->router_logits) {
+        // Keep subsequent builder-generated bindings at their original IDs. The
+        // pinned 256-to-8 lowering creates one softmax handle, three reshape
+        // handles, two TopK handles and one sum handle. These descriptors are
+        // never bound to an operation and need no device storage.
+        constexpr int kRouterHandles = 1 + 3 + 2 + 1;
+        for (int i = 0; i < kRouterHandles; ++i) {
+          model_builder->AddTensor(top_weights.tensor_desc);
+        }
+      }
       hidden = model_builder->AddTensor(hidden.tensor_desc);
       auto bind_scale = [&](DecodeProjection& projection,
                             const TensorHandle* bound) {
@@ -1280,8 +1387,11 @@ absl::Status BuildMoeExpertsGpuGraph(
       bind_scale(gate, gate_shared_scale);
       bind_scale(up, ff1_shared_scale);
       bind_scale(down, linear_shared_scale);
+      const auto& route_input = shared && shared->router_logits
+                                    ? *shared->router_logits
+                                    : top_indices;
       std::vector<TensorHandle> gate_inputs = {
-          src, top_indices, gate.weights, gate.scale, up.weights, up.scale};
+          src, route_input, gate.weights, gate.scale, up.weights, up.scale};
       std::vector<TensorHandle> gate_outputs = {hidden};
       std::vector<TensorHandle> down_inputs = {hidden,       top_indices,
                                                down.weights, down.scale,
@@ -1338,10 +1448,16 @@ absl::Status BuildMoeExpertsGpuGraph(
             shared_hidden.tensor_desc.GetMemorySizeInBytes() +
             (model_dim / 4) * dot.tensor_desc.GetMemorySizeInBytes();
         down_op->flops_ += uint64_t{2} * shared_dim * model_dim + 2 * model_dim;
+        if (shared->router_logits) {
+          gate_op->AddDstTensor("route_ids", top_indices.tensor_desc);
+          gate_op->AddDstTensor("route_scores", top_weights.tensor_desc);
+          gate_outputs.insert(gate_outputs.end(), {top_indices, top_weights});
+        }
       }
       if (selection) {
         ++selection->routed;
         if (shared) ++selection->folded;
+        if (shared && shared->router_logits) ++selection->router_folded;
       }
       model_builder->AddGpuOperation(gate_inputs, gate_outputs,
                                      std::move(gate_op), kDecodeGateUp);

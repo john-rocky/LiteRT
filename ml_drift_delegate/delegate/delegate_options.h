@@ -381,7 +381,8 @@ struct MlDriftDelegateOptions {
   // a model can be fully delegated. The delegated graph can't be invoked.
   bool partition_only = false;
 
-  // Fuse eligible routed and shared decode kernels on M-series Metal.
+  // Select routed decode kernels on M-series Metal. GraphFloat32 can also
+  // fold a shared expert and its matching capped FP16 router into the pair.
   bool enable_moe_decode_fusion = true;
 };
 

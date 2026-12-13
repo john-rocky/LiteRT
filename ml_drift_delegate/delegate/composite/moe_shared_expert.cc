@@ -465,6 +465,109 @@ bool FoldWindowHasPrivateWrites(
   return true;
 }
 
+// Match backwards from the exact two operands consumed by the MoE. Keep the
+// FC and its finite bounds in their original dispatch. The caller rechecks
+// the full scheduling window after adding these four nodes.
+bool MatchRouter(const ::ml_drift::GraphFloat32& graph,
+                 const std::set<::ml_drift::NodeId>& consumed,
+                 const ::ml_drift::CreateGpuModelInfo& info,
+                 const std::set<::ml_drift::ValueId>& shared_ids,
+                 ::ml_drift::GpuModelBuilder* builder, SharedExpert* match) {
+  using Type = ::ml_drift::DataType;
+  const auto& inputs = match->moe_inputs;
+  const auto* a =
+      std::any_cast<MoeExpertsAttributes>(&match->moe->operation.attributes);
+  if (!a || a->num_experts != 256 || a->num_active_experts != 8 ||
+      builder->gpu_info().GetMaxWorkGroupSizeForX() < 64)
+    return false;
+  const auto producer = [&](const ::ml_drift::Value* v, Op op) {
+    return Producer(graph, v, ::ml_drift::ToString(op));
+  };
+  const auto single =
+      [&](const ::ml_drift::Node* n) -> const ::ml_drift::Value* {
+    const auto args = graph.FindInputs(n->id);
+    return args.size() == 1 ? args.front() : nullptr;
+  };
+  const auto vector = [&](const ::ml_drift::Value* v, int channels, Type type) {
+    if (!v || v->quant_params ||
+        v->tensor.shape != ::ml_drift::BHWC(1, 1, 1, channels))
+      return false;
+    const auto h = builder->GetTensor(v->id);
+    if (!h.ok()) return false;
+    const auto& d = h->tensor_desc;
+    return d.GetBHWCShape() == v->tensor.shape && d.GetDataType() == type &&
+           (d.GetLayout() == ::ml_drift::Layout::kHWC ||
+            d.GetLayout() == ::ml_drift::Layout::kBHWC);
+  };
+  const auto* top = producer(inputs[2], Op::kTopK);
+  const auto* div = producer(inputs[1], Op::kDiv);
+  if (!top || !div || !single(top)) return false;
+  const auto outputs = graph.FindOutputs(top->id);
+  const auto factors = graph.FindInputs(div->id);
+  if (outputs.size() != 2 || outputs[1] != inputs[2] || factors.size() != 2 ||
+      factors[0] != outputs[0])
+    return false;
+  const auto* sum = producer(factors[1], Op::kReduceSum);
+  const auto* softmax = producer(single(top), Op::kSoftmax);
+  if (!sum || !softmax || single(sum) != factors[0] || !single(softmax))
+    return false;
+  const auto* k =
+      std::any_cast<::ml_drift::TopKAttributes>(&top->operation.attributes);
+  const auto* axis = std::any_cast<::ml_drift::SoftmaxAttributes>(
+      &softmax->operation.attributes);
+  const auto* axes =
+      std::any_cast<::ml_drift::ReduceAttributes>(&sum->operation.attributes);
+  if (!k || k->k != 8 || !axis || axis->axis != ::ml_drift::Axis::kChannels ||
+      !axes ||
+      axes->dims != std::set<::ml_drift::Axis>{::ml_drift::Axis::kChannels})
+    return false;
+  const auto* logits = single(softmax);
+  const auto capped = [&](const ::ml_drift::Node* node, float bound) {
+    if (!node || !single(node)) return false;
+    const auto* e = std::any_cast<::ml_drift::ElementwiseAttributes>(
+        &node->operation.attributes);
+    const auto* scalar = e ? ::ml_drift::GetIfFloatScalar(&e->param) : nullptr;
+    return scalar && *scalar == bound;
+  };
+  const auto* upper = producer(logits, Op::kMinimum);
+  if (!capped(upper, 65504.f) ||
+      !capped(producer(single(upper), Op::kMaximum), -65504.f))
+    return false;
+  // Keep both stored clamp results under delegate ownership even when the
+  // clamps precede the scheduling window. An external alias can replace
+  // their contents independently of the SSA producer.
+  for (const auto* v : {logits, single(upper)}) {
+    if (graph.IsGraphOutput(v->id) || v->tensor.is_variable_input ||
+        shared_ids.count(v->id) || info.predefined.contains(v->id) ||
+        info.external_mutable_tensors.contains(v->id) ||
+        info.external_immutable_tensors.contains(v->id))
+      return false;
+  }
+  if (!vector(logits, 256, Type::kFloat16) ||
+      !vector(single(top), 256, Type::kFloat16) ||
+      !vector(outputs[0], 8, Type::kFloat16) ||
+      !vector(inputs[2], 8, Type::kInt32) ||
+      !vector(factors[1], 1, Type::kFloat16) ||
+      !vector(inputs[1], 8, Type::kFloat16))
+    return false;
+  // Each required edge was checked above. Reject every additional use.
+  if (graph.FindConsumers(single(top)->id).size() != 1 ||
+      graph.FindConsumers(outputs[0]->id).size() != 2 ||
+      graph.FindConsumers(inputs[2]->id).size() != 1 ||
+      graph.FindConsumers(factors[1]->id).size() != 1 ||
+      graph.FindConsumers(inputs[1]->id).size() != 1 ||
+      graph.FindOutputs(softmax->id).size() != 1 ||
+      graph.FindOutputs(sum->id).size() != 1 ||
+      graph.FindOutputs(div->id).size() != 1)
+    return false;
+  for (const auto* n : {softmax, top, sum, div}) {
+    if (consumed.count(n->id)) return false;
+  }
+  match->router_logits = *builder->GetTensor(logits->id);
+  match->replaced.insert({softmax->id, top->id, sum->id, div->id});
+  return true;
+}
+
 }  // namespace
 
 std::optional<SharedExpert> MatchSharedExpert(
@@ -478,6 +581,23 @@ std::optional<SharedExpert> MatchSharedExpert(
     MetalMoeSelection* selection, std::set<::ml_drift::NodeId>* stock_nodes) {
   if (!context || !builder->gpu_info().IsApiMetal()) return std::nullopt;
   const auto* start = graph.GetNode(first);
+  // Routing can precede all three shared-fold branches in execution order.
+  const bool router_first =
+      start->operation.type == ::ml_drift::ToString(Op::kSoftmax);
+  if (router_first) {
+    auto probs = graph.FindOutputs(first);
+    if (probs.size() != 1) return std::nullopt;
+    auto users = graph.FindConsumers(probs[0]->id);
+    if (users.size() != 1 ||
+        users[0]->operation.type != ::ml_drift::ToString(Op::kTopK))
+      return std::nullopt;
+    auto top = graph.FindOutputs(users[0]->id);
+    if (top.size() != 2) return std::nullopt;
+    auto experts = graph.FindConsumers(top[1]->id);
+    if (experts.size() != 1 || experts[0]->operation.type != kMoeExpertsType)
+      return std::nullopt;
+    start = experts[0];
+  }
   auto is_fc = [](const ::ml_drift::Node* node) {
     return node && (node->operation.type ==
                         ::ml_drift::ToString(Op::kFullyConnectedInt4) ||
@@ -575,7 +695,7 @@ std::optional<SharedExpert> MatchSharedExpert(
            t->tensor_desc.GetBHWCShape() == ::ml_drift::BHWC(1, 1, 1, c) &&
            t->tensor_desc.GetDataType() == dtype;
   };
-  SharedExpert match;
+  SharedExpert match{};
   match.scalar_first = graph.FindInputs(mul->id)[0] == factors[1];
   match.shared_block = gate_block;
   // Predict which producer LinkNodes attaches to this equal-shape ADD.
@@ -615,10 +735,19 @@ std::optional<SharedExpert> MatchSharedExpert(
       return std::nullopt;
     match.replaced.insert(node->id);
   }
-  if (!match.replaced.count(first) || match.replaced.size() != 8 ||
+  if (!match.replaced.count(start->id) || match.replaced.size() != 8 ||
       !vector(*graph.FindOutputs(add->id)[0], h) ||
       !FoldWindowHasPrivateWrites(graph, match, *dot, info, shared_ids))
     return std::nullopt;
+  // A failed extension leaves the shared fold available at its original first
+  // node.
+  const auto original_nodes = match.replaced;
+  if (MatchRouter(graph, consumed, info, *shared_ids, builder, &match) &&
+      !FoldWindowHasPrivateWrites(graph, match, *dot, info, shared_ids)) {
+    match.router_logits.reset();
+    match.replaced = original_nodes;
+  }
+  if (!match.replaced.count(first)) return std::nullopt;
   auto dst = builder->GetTensor(graph.FindOutputs(add->id)[0]->id);
   auto layout = dst->tensor_desc.GetLayout();
   if (layout != ::ml_drift::Layout::kHWC && layout != ::ml_drift::Layout::kBHWC)
@@ -641,7 +770,7 @@ std::optional<SharedExpert> MatchSharedExpert(
                                 builder, &match, true, &external_destinations,
                                 selection, context)
            .ok()) {
-    stock_nodes->insert(moe->id);
+    if (!router_first) stock_nodes->insert(moe->id);
     return std::nullopt;
   }
   auto dot_args = graph.FindInputs(dot->id);

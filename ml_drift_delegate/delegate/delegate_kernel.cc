@@ -1157,9 +1157,10 @@ absl::Status DelegateKernel::InitMetalMoePartition(
                   info, model, nullptr, /*may_share_memory_manager=*/true);
     if (result.ok()) {
       ctx_ = std::move(*result);
-      TFLITE_LOG_PROD(tflite::TFLITE_LOG_VERBOSE,
-                      "Metal MoE partition: routed %d, folded %d",
-                      selected.routed, selected.folded);
+      TFLITE_LOG_PROD(
+          tflite::TFLITE_LOG_VERBOSE,
+          "Metal MoE partition: routed %d, folded %d, router folded %d",
+          selected.routed, selected.folded, selected.router_folded);
       return absl::OkStatus();
     }
     if (!result.status().GetPayload(kMoeDecodePipelineLimit)) {
