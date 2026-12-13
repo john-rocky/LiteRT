@@ -384,6 +384,10 @@ struct MlDriftDelegateOptions {
   // Fuse eligible single-token HC up/mean kernels on M-series Metal by default.
   // Set false to keep the stock kernels.
   bool enable_hc_up_mean_fusion = true;
+
+  // Fuse eligible single-token HC down-side front-end kernels on M-series
+  // Metal by default. Set false to keep the stock kernels.
+  bool enable_hc_down_front_fusion = true;
 };
 
 namespace litert::ml_drift {

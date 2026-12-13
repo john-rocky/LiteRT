@@ -71,6 +71,7 @@
 #include "ml_drift_delegate/delegate/composite/custom_parsers.h"
 #include "ml_drift_delegate/delegate/composite/custom_transformations.h"
 #include "ml_drift_delegate/delegate/composite/gated_delta_update_parser.h"
+#include "ml_drift_delegate/delegate/composite/hc_down_front.h"
 #include "ml_drift_delegate/delegate/composite/hc_up_mean.h"
 #include "ml_drift_delegate/delegate/composite/ir/custom_parsers.h"
 #include "ml_drift_delegate/delegate/composite/ir/litert_op_selector.h"
@@ -89,13 +90,13 @@
 #include "ml_drift_delegate/tflite/model_builder.h"
 #include "ml_drift_delegate/tflite/object_reader.h"
 #include "ml_drift_delegate/tflite/shared_const_tensor_map.h"
-#include "weight_loader/external_weight_loader_litert.h"
 #include "tflite/c/c_api_types.h"
 #include "tflite/core/c/common.h"
 #include "tflite/core/subgraph.h"
 #include "tflite/delegates/serialization.h"
 #include "tflite/kernels/kernel_util.h"
 #include "tflite/profiling/memory_latency_logger.h"  // IWYU pragma: keep
+#include "weight_loader/external_weight_loader_litert.h"
 
 namespace litert::ml_drift {
 namespace {
@@ -420,9 +421,14 @@ absl::Status DelegateKernel::InitializeGraphFloat32(
   absl::flat_hash_set<::ml_drift::ValueId> preserved_fp32_values;
   const bool hc_enabled = SupportsHcUpMean(
       delegate_data_->options->enable_hc_up_mean_fusion, &gpu_info);
+  const bool hc_down_enabled = SupportsHcUpMean(
+      delegate_data_->options->enable_hc_down_front_fusion, &gpu_info);
+  // Both folds take their own seeds from this one list (mean and RMS nodes).
   std::vector<::ml_drift::NodeId> hc_site_seeds;
   for (const auto* node : graph.nodes()) {
     if (hc_enabled && IsHcSiteSeed(graph, *node))
+      hc_site_seeds.push_back(node->id);
+    if (hc_down_enabled && IsHcDownFrontSeed(graph, *node))
       hc_site_seeds.push_back(node->id);
     if (node->operation.type == "gated_delta_update") {
       bool force_fp32 = true;
@@ -1253,11 +1259,14 @@ absl::Status DelegateKernel::InitInferenceContext(
   ABSL_ASSIGN_OR_RETURN(auto gpu_info, backend_->GetInfo());
   auto try_hc = [&](std::unique_ptr<::ml_drift::GpuModel>& stock) {
     if (seeds.empty() || !SupportsHcUpMean(true, &gpu_info)) return false;
+    // Each fold matches only its own seeds in the shared list.
+    const bool up = MayFoldHcSites(*graph, seeds, create_info);
+    const bool down = MayFoldHcDownFront(*graph, seeds, create_info);
     if ((delegate_data_->options->convert_weights_on_gpu &&
          !delegate_data_->options->enable_constant_tensors_sharing &&
          ::ml_drift::WeightsManager::IsGpuWeightsPreparationSupported(
              gpu_info)) ||
-        !MayFoldHcSites(*graph, seeds, create_info)) {
+        (!up && !down)) {
       return false;
     }
     HcSharedConstants shared;
@@ -1266,27 +1275,42 @@ absl::Status DelegateKernel::InitInferenceContext(
       if (it != create_info.external_immutable_tensors.end())
         shared.insert(*it);
     }
-    ::ml_drift::GpuModel trial;
-    LiteRtOpSelector selector(&create_info, &gpu_info);
-    auto status = ::ml_drift::GraphToGpuModel(*graph, create_info, gpu_info,
-                                              &trial, &selector);
-    int count = status.ok() ? FoldHcSites(*graph, create_info, gpu_info, seeds,
-                                          &trial, shared)
-                            : 0;
-    if (count > 0) {
-      // Keep the fresh context on success. Its private allocations disappear
-      // with it on any compilation, allocation, binding or tuning failure.
-      auto fresh =
-          backend_->CreateInferenceContext(create_info, trial, nullptr,
-                                           /*may_share_memory_manager=*/false);
-      if (fresh.ok()) {
-        ctx_ = std::move(*fresh);
-        return true;
+    auto attempt = [&](bool with_down) {
+      ::ml_drift::GpuModel trial;
+      LiteRtOpSelector selector(&create_info, &gpu_info);
+      auto status = ::ml_drift::GraphToGpuModel(*graph, create_info, gpu_info,
+                                                &trial, &selector);
+      int count = status.ok() && up ? FoldHcSites(*graph, create_info, gpu_info,
+                                                  seeds, &trial, shared)
+                                    : 0;
+      // The down-side front end runs after the up/mean fold on the same model.
+      if (status.ok() && with_down && count >= 0) {
+        const int folded =
+            FoldHcDownFront(*graph, create_info, gpu_info, seeds, &trial);
+        count = folded < 0 ? folded : count + folded;
       }
-    }
-    if (status.ok() && count == 0)
-      stock = std::make_unique<::ml_drift::GpuModel>(std::move(trial));
-    return false;
+      if (count > 0) {
+        // Keep the fresh context on success. Its private allocations disappear
+        // with it on any compilation, allocation, binding or tuning failure.
+        auto fresh = backend_->CreateInferenceContext(
+            create_info, trial, nullptr, /*may_share_memory_manager=*/false);
+        if (fresh.ok()) {
+          ctx_ = std::move(*fresh);
+          return true;
+        }
+      }
+      if (status.ok() && count == 0)
+        stock = std::make_unique<::ml_drift::GpuModel>(std::move(trial));
+      return false;
+    };
+    if (attempt(down)) return true;
+    // A partly folded model cannot be reused. When the trial with the down-side
+    // kernels did not give a program, lower again and keep the up/mean fold
+    // alone rather than losing both.
+    if (!down || !up || stock) return false;
+    ABSL_LOG(INFO) << "HC down-side front fusion: the fused program could not "
+                      "be created; trying the up/mean fusion alone";
+    return attempt(false);
   };
   LiteRtOpSelector op_selector(&create_info, &gpu_info);
   if (ReadFromSerializedData()) {
